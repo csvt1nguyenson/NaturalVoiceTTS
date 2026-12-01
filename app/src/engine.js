@@ -31,6 +31,10 @@ const $ = (id) => document.getElementById(id);
 const TAURI = typeof window === "undefined" ? null : window.__TAURI__ || null;
 const IS_DESKTOP = Boolean(TAURI?.core?.invoke);
 const API_BASE = "";
+// Rust tự bỏ qua nếu cửa sổ app đang được focus.
+export function toast(title, body) {
+  if (IS_DESKTOP) TAURI.core.invoke("notify_user", { title, body }).catch((e) => log(`Không gửi được thông báo Windows: ${e}`));
+}
 const apiFetch = async (path, options = {}) => {
   if (!IS_DESKTOP) return fetch(`${API_BASE}${path}`, options);
   let body = {};
@@ -694,6 +698,7 @@ function askAcceptV2(message) {
       notify(); resolve(ok);
     };
     state.ui.modal = { message, confirm: () => close(true), cancel: () => close(false) }; notify();
+    toast("Cần bạn xác nhận", "v3/v4 đang bảo trì. Mở app để đồng ý render bằng Multilingual v2.");
   });
   return v2Prompt;
 }
@@ -1389,7 +1394,10 @@ const runThenBalance = (fn) => safe(async (...args) => {
     if ($("toolSelect")?.value) await refreshBalance().catch(() => {});
     const secs = (Date.now() - start) / 1000;
     if (secs >= 3) state.ui.lastRun = runSummary(state.items.filter(isDone).length - done0, state.items.filter((i) => i.status === "Error").length, secs, credit0 - Number(state.ui.credit));
-    if (state.ui.lastRun) log(`Tổng kết: ${state.ui.lastRun}.`);
+    if (state.ui.lastRun) {
+      log(`Tổng kết: ${state.ui.lastRun}.`);
+      toast(state.items.some((i) => i.status === "Error") ? "Render bị lỗi" : "Chạy xong", `${state.ui.lastRun}.`);
+    }
     notify();
   }
 });

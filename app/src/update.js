@@ -1,4 +1,4 @@
-﻿import { state, notify, activeJobCount, logUpdate } from './engine.js';
+﻿import { state, notify, activeJobCount, logUpdate, toast } from './engine.js';
 const EVERY = 30 * 60 * 1000;
 let skipped = '', waiting = null, started = false;
 export function bootUpdate() {
@@ -36,4 +36,5 @@ function showWhenIdle() {
     later: () => { skipped = update.version; try { sessionStorage.setItem('nv.skipUpdate', skipped); } catch {} state.ui.update = null; notify(); }
   };
   state.ui.update = ui; notify();
+  toast('Có bản cập nhật mới', 'Mở NaturalVoice để cập nhật.');
 }

@@ -1969,7 +1969,7 @@ dependencies = [
 
 [[package]]
 name = "naturalvoice_desktop"
-version = "2.0.2"
+version = "2.0.3"
 dependencies = [
  "regex",
  "reqwest 0.12.28",
@@ -1980,6 +1980,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-process",
  "tauri-plugin-updater",
+ "tauri-winrt-notification",
  "tokio",
 ]
 
@@ -3901,6 +3902,17 @@ dependencies = [
  "dunce",
  "embed-resource",
  "toml 1.1.8+spec-1.1.0",
+]
+
+[[package]]
+name = "tauri-winrt-notification"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f37a6c354fd28fc9e322ed9bd47e3959576dad28c9d58ea1cf888cce1c7ccb36"
+dependencies = [
+ "thiserror 2.0.21",
+ "windows",
+ "windows-version",
 ]
 
 [[package]]

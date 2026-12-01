@@ -187,8 +187,8 @@ const Source = memo(function Source() {
       <Btn title="Chọn thư mục .txt, audio lưu cạnh file gốc" onClick={actions.pickBatchFolder}>Chọn thư mục</Btn>
       <Btn onClick={actions.scanBatchPath}>Quét</Btn>
       <span className="mx-1 text-xs text-muted-foreground">hoặc</span>
-      <Btn title="Thêm file .srt, .txt, .dgt lẻ, audio lưu trong thư mục output của app" onClick={actions.importFile}>Thêm file</Btn>
-      <Btn title="Thêm cả thư mục .srt, .txt, .dgt, audio lưu trong thư mục output của app" onClick={actions.importFolder}>Thêm thư mục SRT</Btn>
+      <Btn title="Thêm file .srt, .txt, .dgt lẻ, audio lưu cạnh file gốc" onClick={actions.importFile}>Thêm file</Btn>
+      <Btn title="Thêm cả thư mục .srt, .txt, .dgt, audio lưu cạnh file gốc" onClick={actions.importFolder}>Thêm thư mục SRT</Btn>
     </div>
   );
 });
