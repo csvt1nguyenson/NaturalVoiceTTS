@@ -977,7 +977,8 @@ pub async fn api(backend: State<'_, Backend>, request: ApiRequest) -> Result<Val
     match backend.handle(request).await {
         Ok(body) => Ok(json!({ "status": 200, "body": body })),
         Err(message) => {
-            if !path.starts_with("/api/logs") && !path.starts_with("/api/poll-render") {
+            // Lỗi "chỉ còn v2" do giao diện tự xử lý (thử v3 hoặc hiện popup), không ghi câu "Nhấn Đồng ý" gây hiểu nhầm.
+            if !path.starts_with("/api/logs") && !path.starts_with("/api/poll-render") && !message.contains("render bằng v2") {
                 backend.log(format!("{path}: {message}"));
             }
             Ok(json!({ "status": 500, "body": { "error": message } }))

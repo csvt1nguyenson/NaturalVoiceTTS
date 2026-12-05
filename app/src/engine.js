@@ -726,6 +726,7 @@ async function startRender(body, holder, keyName) {
     if (!isV2OnlyError(error) || body.args.accept_v2) throw error;
     const v4 = body.args.model, v3 = v3Works === false ? "" : v3Of(v4);
     if (v3) {
+      if (v3Works === null) log(`Eleven v4 đang bảo trì, đang thử ${v3} (không cần bấm Đồng ý).`);
       body.args.model = v3;
       try {
         const data = await send();
@@ -845,8 +846,19 @@ const POLL_EVERY_MS = 10000;
 function waitForJobResult(jobId, item) {
   return new Promise((resolve, reject) => {
     activeJobs.set(jobId, { item, resolve, reject, since: Date.now() });
+    saveOpenJobs();
     if (!pollerTimer) pollerTimer = setTimeout(pollActiveJobs, POLL_EVERY_MS);
   });
+}
+// Job chưa xong được ghi lại; mở app lần sau thì huỷ hết để chạy mới, không bị job cũ chiếm chỗ.
+const OPEN_JOBS = "nv.openJobs";
+function saveOpenJobs() { try { localStorage.setItem(OPEN_JOBS, JSON.stringify([...activeJobs.keys()])); } catch {} }
+async function cancelLeftoverJobs() {
+  let ids = [];
+  try { ids = JSON.parse(localStorage.getItem(OPEN_JOBS) || "[]"); localStorage.removeItem(OPEN_JOBS); } catch {}
+  if (!ids.length) return;
+  const done = await Promise.all(ids.map((id) => callMcpTool("cancel_job", { job_id: id }).then(() => 1, () => 0)));
+  log(`Đã huỷ ${done.reduce((a, b) => a + b, 0)}/${ids.length} job còn chạy từ lần mở app trước.`);
 }
 async function pollActiveJobs() {
   pollerTimer = null;
@@ -878,6 +890,7 @@ async function pollActiveJobs() {
     if (isRateLimitError(error)) applyRateLimit(error);
     else log(`Poll lỗi: ${error.message}`);
   }
+  saveOpenJobs();
   if (activeJobs.size) pollerTimer = setTimeout(pollActiveJobs, POLL_EVERY_MS);
 }
 
@@ -892,7 +905,9 @@ function applyRateLimit(error) {
   const until = Date.now() + secs * 1000;
   if (until <= state.pausedUntil) return;
   state.pausedUntil = until;
-  log(`Hết lượt tạo job ở mọi key. Tạm nghỉ ${Math.floor(secs / 60)} phút ${secs % 60} giây rồi tự chạy tiếp. Thêm key để không phải chờ.`);
+  // AIVIE đầy 10 job (thường do job của lần chạy trước còn đang render): chờ chỗ trống, không tính là lỗi.
+  if (/Hàng đợi đã đủ/i.test(String(error?.message || error))) log(`Hàng đợi AIVIE đang đủ job (có thể còn job của lần chạy trước). Chờ ${secs} giây rồi tạo tiếp.`);
+  else log(`Hết lượt tạo job ở mọi key. Tạm nghỉ ${Math.floor(secs / 60)} phút ${secs % 60} giây rồi tự chạy tiếp. Thêm key để không phải chờ.`);
   clearInterval(pauseTicker);
   pauseTicker = setInterval(() => {
     const left = Math.max(0, Math.ceil((state.pausedUntil - Date.now()) / 1000));
@@ -1381,7 +1396,7 @@ function formatTime(total) {
 }
 
 function isRateLimitError(error) {
-  return /gọi quá nhanh|rate.?limit|rate_limited|too many|try again after|thử lại sau|429/i.test(String(error?.message || error));
+  return /gọi quá nhanh|rate.?limit|rate_limited|too many|try again after|thử lại sau|429|Hàng đợi đã đủ/i.test(String(error?.message || error));
 }
 
 const safe = (fn) => (...args) => Promise.resolve().then(() => fn(...args)).catch((e) => log(e.message));
@@ -1479,6 +1494,7 @@ async function bootConnection() {
       if (data.hasSavedApiKey) {
         state.ui.keyHint = `Đang kết nối backend/API (lần ${attempt}/8)...`;
         await connect();
+        await cancelLeftoverJobs();
         await refreshBalance();
         state.ui.keyHint = `Đang dùng ${data.keyCount || 1} key lưu trên máy. Dán danh sách key mới rồi bấm Lưu key để thay.`;
         log("Tự động kết nối API thành công!");
