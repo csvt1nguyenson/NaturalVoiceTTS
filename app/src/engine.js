@@ -685,6 +685,19 @@ async function clearKey() {
 // AIVIE báo v3/v4 tạm bảo trì (job.model_v2_only, chưa trừ credit): hỏi một lần, đồng ý thì gửi lại với accept_v2.
 // Các dòng chạy song song gặp cùng lỗi thì chờ chung một popup. Đồng ý được nhớ tới khi đóng app.
 let acceptV2 = false;
+// Lúc app đổi model vì v4/v3 bảo trì. Job tạo trước đó bằng model cũ có thể kẹt "queued" mãi trên AIVIE.
+let fallbackAt = 0;
+const jobModels = new Map(); // jobId -> model đã gửi ("v2" khi có accept_v2)
+// Model đang bảo trì: v4 khi đã phải đổi khỏi v4; cả v3 và v4 khi đã đồng ý v2.
+function maintainedModel(model) {
+  if (!model || model === "v2") return false;
+  if (acceptV2) return /eleven_v[34]/.test(model);
+  return v3Works !== null && /eleven_v4/.test(model);
+}
+// Job tạo bằng model đang bảo trì mà vẫn "queued" 1 phút sau khi đổi model: AIVIE sẽ không render nó.
+function isStuckJob(status, model, now) {
+  return status === "queued" && fallbackAt > 0 && now - fallbackAt > 60 * 1000 && maintainedModel(model);
+}
 let v2Prompt = null;
 function isV2OnlyError(error) { return /model_v2_only|accept_v2|bằng v2/i.test(String(error?.message || error)); }
 function askAcceptV2(message) {
@@ -693,7 +706,7 @@ function askAcceptV2(message) {
   if (!v2Prompt) v2Prompt = new Promise((resolve) => {
     const close = (ok) => {
       state.ui.modal = null; v2Prompt = null;
-      if (ok) { acceptV2 = true; log("Đã đồng ý render bằng Multilingual v2 trong lúc v3/v4 bảo trì."); }
+      if (ok) { acceptV2 = true; fallbackAt = Date.now(); log("Đã đồng ý render bằng Multilingual v2 trong lúc v3/v4 bảo trì."); }
       else { state.running = false; updateStatusBar(); log("Không đồng ý render bằng v2, đã dừng. Chạy lại sau hoặc đổi model/giọng khác."); }
       notify(); resolve(ok);
     };
@@ -719,6 +732,7 @@ async function startRender(body, holder, keyName) {
     const res = await apiFetch("/api/start-render", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     const data = await res.json();
     if (!res.ok || data.error) throw new Error(data.error || "Start render failed");
+    jobModels.set(data.jobId, body.args.accept_v2 ? "v2" : body.args.model);
     return data;
   };
   try { return await send(); }
@@ -730,7 +744,7 @@ async function startRender(body, holder, keyName) {
       body.args.model = v3;
       try {
         const data = await send();
-        if (v3Works !== true) log(`Eleven v4 đang bảo trì, chuyển sang ${v3} tới khi đóng app.`);
+        if (v3Works !== true) { fallbackAt = Date.now(); log(`Eleven v4 đang bảo trì, chuyển sang ${v3} tới khi đóng app.`); }
         v3Works = true;
         return data;
       } catch (e) {
@@ -882,7 +896,13 @@ async function pollActiveJobs() {
       }
       else {
         entry.item.status = r.status === "rendering" ? "Rendering" : `AIVIE ${r.status}`;
-        if (Date.now() - entry.since > 15 * 60 * 1000) { activeJobs.delete(id); entry.reject(Object.assign(new Error(`AIVIE job ${id} chờ quá 15 phút, bỏ qua.`), { jobEnded: true, stale: true })); }
+        // Kẹt hàng chờ: huỷ trên AIVIE để trả chỗ, rồi tạo lại (bằng model mới nếu vừa đổi vì bảo trì).
+        const stuck = isStuckJob(r.status, jobModels.get(id), Date.now());
+        if (stuck || Date.now() - entry.since > 15 * 60 * 1000) {
+          activeJobs.delete(id); jobModels.delete(id);
+          callMcpTool("cancel_job", { job_id: id }).catch(() => {});
+          entry.reject(Object.assign(new Error(stuck ? `AIVIE job ${id} tạo bằng model đang bảo trì, kẹt hàng chờ: đã huỷ, tạo lại.` : `AIVIE job ${id} chờ quá 15 phút: đã huỷ.`), { jobEnded: true, stale: true, requeue: stuck }));
+        }
       }
     }
     renderBatchFiles(); renderRows();
@@ -1038,7 +1058,9 @@ function assignTimingsByLength(items, totalSeconds) {
 // "Tự chạy lại khi lỗi": đưa lại về cuối hàng đợi, suất nào rảnh thì chạy. Tối đa 3 lần để không đốt quota.
 const MAX_AUTO_RETRY = 3;
 function retryLater(target, error) {
-  if (!$("loopMode")?.checked || !state.running) return false;
+  if (!state.running) return false;
+  if (error.requeue) { log(`Tạo lại: ${target.label || `${target.fileName} dòng ${target.part}`}`); return true; } // không tính vào 3 lần
+  if (!$("loopMode")?.checked) return false;
   if (!isAivieTtsTool()) return false; // tool khác không có mã chống trùng, chạy lại có thể tạo 2 job
   if (/vượt Max credit|Không đồng ý render bằng v2/i.test(error.message)) return false;
   target.autoRetries = (target.autoRetries || 0) + 1;

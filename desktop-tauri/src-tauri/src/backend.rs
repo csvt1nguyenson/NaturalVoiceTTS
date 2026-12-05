@@ -11,10 +11,6 @@ use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
 
 const DEFAULT_MCP_URL: &str = "https://app.aivie.pro/api/v1/mcp";
-const DRIVE_ALIASES: &[(&str, &str)] = &[
-    ("Y:", r"\\kavomedia\TaiNguyen"),
-    ("Z:", r"\\KAVO73NGXI\Tai Lieu"),
-];
 
 #[derive(Clone)]
 struct McpSession {
@@ -59,14 +55,9 @@ pub struct Backend {
 
 #[derive(Deserialize)]
 pub struct ApiRequest {
-    #[serde(default = "default_method")]
-    method: String,
     path: String,
     #[serde(default)]
     body: Value,
-}
-fn default_method() -> String {
-    "GET".into()
 }
 
 type ApiResult = Result<Value, String>;
@@ -83,7 +74,6 @@ impl Backend {
         let candidates = [
             resource_dir.join("resources").join("ffmpeg.exe"),
             resource_dir.join("ffmpeg.exe"),
-            PathBuf::from(r"D:\SON HOANG\2. DATA\DgtAutoEleven\ffmpeg.exe"),
         ];
         let ffmpeg = candidates.iter().find(|p| p.exists()).cloned().unwrap_or(candidates[0].clone());
         let _ = std::fs::create_dir_all(&data_dir);
@@ -166,7 +156,13 @@ impl Backend {
             (json!(q.used), json!(q.blocked))
         };
         let v = json!({ "mcpUrl": s.url, "apiKey": s.api_key, "apiKeys": s.keys, "usage": used, "blocked": blocked });
-        std::fs::write(self.config_path(), serde_json::to_string_pretty(&v).unwrap()).map_err(|e| e.to_string())
+        // Ghi file tạm rồi đổi tên: tắt ngang lúc ghi không làm hỏng file đang chứa key.
+        let path = self.config_path();
+        let tmp = path.with_extension("json.tmp");
+        static SAVING: Mutex<()> = Mutex::new(()); // nhiều job song song cùng lưu: mỗi lần một người ghi
+        let _guard = SAVING.lock().unwrap();
+        std::fs::write(&tmp, serde_json::to_string_pretty(&v).unwrap()).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
     }
 
     // ---------- MCP ----------
@@ -404,23 +400,6 @@ impl Backend {
             .into())
     }
 
-    async fn wait_for_job(&self, job_id: &str) -> ApiResult {
-        for _ in 0..120 {
-            let result = self.call_tool("get_job", json!({ "job_id": job_id })).await?;
-            let data = content_json(&result);
-            let status = job_status(&data);
-            if status == "completed" {
-                return Ok(data);
-            }
-            if matches!(status.as_str(), "failed" | "cancelled" | "canceled") {
-                let msg = data.get("error").or(data.get("message")).and_then(Value::as_str).unwrap_or("");
-                return Err(format!("AIVIE job {status}: {msg}").trim().into());
-            }
-            let secs = data.get("poll_after_seconds").and_then(Value::as_f64).unwrap_or(2.0).max(1.0);
-            tokio::time::sleep(Duration::from_secs_f64(secs)).await;
-        }
-        Err("AIVIE job timeout.".into())
-    }
 
     fn mark_downloaded(&self, job_id: &str) {
         if let Some(j) = self.render_jobs.lock().unwrap().get_mut(job_id) {
@@ -493,17 +472,6 @@ impl Backend {
         Ok((args, full_path, filename))
     }
 
-    async fn render_tts(&self, body: &Value) -> ApiResult {
-        let (args, full_path, filename) = self.prepare_tts(body).await?;
-        let result = self.call_tool("create_tts_job", args).await?;
-        let job_id = find_job_id(&result).ok_or("AIVIE không trả job_id.")?;
-        let job = self.wait_for_job(&job_id).await?;
-        self.download_job_audio(&job_id, &full_path).await?;
-        Ok(json!({
-            "result": { "create": result, "job": job },
-            "saved": { "filename": filename, "fullPath": full_path, "mimeType": "audio/mpeg", "jobId": job_id }
-        }))
-    }
 
     async fn start_render(&self, body: &Value) -> ApiResult {
         let (args, full_path, filename) = self.prepare_tts(body).await?;
@@ -515,37 +483,6 @@ impl Backend {
         Ok(json!({ "jobId": job_id, "status": "queued", "filename": filename, "result": result }))
     }
 
-    async fn poll_render(&self, job_id: &str) -> ApiResult {
-        let (filename, full_path, downloaded) = {
-            let jobs = self.render_jobs.lock().unwrap();
-            let j = jobs.get(job_id).ok_or("Không tìm thấy local render job.")?;
-            (j.filename.clone(), j.full_path.clone(), j.downloaded)
-        };
-        let result = self.call_tool("get_job", json!({ "job_id": job_id })).await?;
-        let data = content_json(&result);
-        let status = job_status(&data);
-        if status == "completed" {
-            if !downloaded {
-                self.download_job_audio(job_id, &full_path).await?;
-                self.mark_downloaded(job_id);
-            }
-            return Ok(json!({
-                "status": status, "job": data,
-                "saved": { "filename": filename, "fullPath": full_path, "mimeType": "audio/mpeg", "jobId": job_id }
-            }));
-        }
-        if matches!(status.as_str(), "failed" | "cancelled" | "canceled") {
-            let err = data
-                .get("error")
-                .or(data.get("message"))
-                .and_then(Value::as_str)
-                .map(String::from)
-                .unwrap_or_else(|| format!("AIVIE job {status}"));
-            return Ok(json!({ "status": status, "job": data, "error": err }));
-        }
-        let after = data.get("poll_after_seconds").cloned().unwrap_or(json!(3));
-        Ok(json!({ "status": status, "job": data, "pollAfterSeconds": after }))
-    }
 
     /// Hỏi trạng thái nhiều job bằng MỘT lần gọi list_jobs, để tiết kiệm hạn mức API.
     async fn poll_many(&self, ids: &[String]) -> ApiResult {
@@ -853,28 +790,6 @@ impl Backend {
                 }
                 Ok(json!({ "count": files.len(), "files": files }))
             }
-            "/api/prepare-output-folders" => {
-                let sources = body.get("sourcePaths").and_then(Value::as_array).ok_or("Thiếu danh sách file nguồn.")?;
-                let mut folders = Vec::new();
-                for raw in sources {
-                    let source = raw.as_str().ok_or("Đường dẫn file nguồn không hợp lệ.")?;
-                    let source = resolve_folder_path(source);
-                    if !source.is_file() {
-                        return Err(format!("Không tìm thấy file nguồn: {}", source.display()));
-                    }
-                    let extension = source.extension().and_then(|ext| ext.to_str()).unwrap_or("");
-                    if !extension.eq_ignore_ascii_case("txt") && !extension.eq_ignore_ascii_case("srt") {
-                        return Err(format!("Chỉ hỗ trợ TXT/SRT: {}", source.display()));
-                    }
-                    let stem = source.file_stem().ok_or("Tên file nguồn không hợp lệ.")?;
-                    let parent = source.parent().ok_or("Không xác định được thư mục file nguồn.")?;
-                    let folder = parent.join(stem);
-                    std::fs::create_dir_all(&folder)
-                        .map_err(|error| format!("Không tạo được thư mục {}: {error}", folder.display()))?;
-                    folders.push(folder);
-                }
-                Ok(json!({ "count": folders.len(), "folders": folders }))
-            }
             "/api/scan-folder" => {
                 let folder = s("folderPath").ok_or("Chưa nhập đường dẫn thư mục.")?;
                 let exts: Vec<String> = body
@@ -912,9 +827,6 @@ impl Backend {
                     return Err("Chưa kết nối MCP. Hãy bấm Kết nối trước.".into());
                 }
                 let tool = s("toolName").unwrap_or_default();
-                if tool == "create_tts_job" {
-                    return self.render_tts(&body).await;
-                }
                 let result = self.call_tool(&tool, body.get("args").cloned().unwrap_or(json!({}))).await?;
                 Ok(json!({ "result": result, "saved": Value::Null }))
             }
@@ -924,18 +836,10 @@ impl Backend {
                 }
                 self.start_render(&body).await
             }
-            "/api/poll-render" => self.poll_render(&s("jobId").ok_or("Thiếu jobId.")?).await,
             "/api/poll-many" => {
                 let ids: Vec<String> = body.get("jobIds").and_then(Value::as_array)
                     .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
                 self.poll_many(&ids).await
-            }
-            "/api/save-text" => {
-                let name = safe_name(&s("filename").unwrap_or_default()).trim_end_matches('.').to_string();
-                let name = if name.is_empty() { "output.txt".to_string() } else { name };
-                let full = self.output_dir.join(&name);
-                std::fs::write(&full, s("text").unwrap_or_default()).map_err(|e| e.to_string())?;
-                Ok(json!({ "fullPath": full, "filename": name }))
             }
             "/api/join" => self.join_mp3_and_srt(&body),
             "/api/open-output" => {
@@ -978,7 +882,7 @@ pub async fn api(backend: State<'_, Backend>, request: ApiRequest) -> Result<Val
         Ok(body) => Ok(json!({ "status": 200, "body": body })),
         Err(message) => {
             // Lỗi "chỉ còn v2" do giao diện tự xử lý (thử v3 hoặc hiện popup), không ghi câu "Nhấn Đồng ý" gây hiểu nhầm.
-            if !path.starts_with("/api/logs") && !path.starts_with("/api/poll-render") && !message.contains("render bằng v2") {
+            if !path.starts_with("/api/logs") && !message.contains("render bằng v2") {
                 backend.log(format!("{path}: {message}"));
             }
             Ok(json!({ "status": 500, "body": { "error": message } }))
@@ -1224,17 +1128,6 @@ fn is_disk_path(s: &str) -> bool {
 
 fn resolve_folder_path(input: &str) -> PathBuf {
     let cleaned = normalize_folder_path(input);
-    let b = cleaned.as_bytes();
-    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-        let drive = cleaned[..2].to_uppercase();
-        if Path::new(&format!("{drive}\\")).exists() {
-            return PathBuf::from(&cleaned);
-        }
-        if let Some((_, alias)) = DRIVE_ALIASES.iter().find(|(d, _)| *d == drive) {
-            let rest = cleaned[2..].trim_start_matches(['\\', '/']);
-            return Path::new(alias).join(rest);
-        }
-    }
     PathBuf::from(cleaned)
 }
 

@@ -4,16 +4,7 @@ App nội bộ mô phỏng workflow Dgt Auto TTS: import `.srt`/`.txt`, chia ite
 
 ## Chạy
 
-```powershell
-cd C:\Users\MTC\Documents\Codex\2026-10-09\https-app-aivie-pro-api-v1\app
-npm start
-```
-
-Mở:
-
-```text
-http://127.0.0.1:3177
-```
+App chỉ chạy bản desktop (Tauri): `run-desktop-dev.bat` ở thư mục gốc. Bản web (`server.js`) đã bỏ ngày 2026-12-05.
 
 ## Kết nối AIVIE
 

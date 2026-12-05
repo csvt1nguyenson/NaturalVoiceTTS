@@ -6,8 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "test": "node --test",
-    "start": "node server.js"
+    "test": "node --test"
   },
   "devDependencies": {
     "@fontsource-variable/google-sans": "^5.3.2",

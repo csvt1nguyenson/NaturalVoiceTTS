@@ -130,7 +130,7 @@ test("saved voices are keyed by channel name", () => {
 test("idempotency key changes only when the request content changes", async () => {
   const sent = [];
   const c = load(["let v3Works"], {
-    acceptV2: false, crypto: { randomUUID: (() => { let n = 0; return () => `k${++n}`; })() },
+    acceptV2: false, jobModels: new Map(), crypto: { randomUUID: (() => { let n = 0; return () => `k${++n}`; })() },
     apiFetch: async (_u, o) => { sent.push(JSON.parse(o.body).args.idempotency_key); return { ok: true, json: async () => ({ jobId: "j" }) }; }
   });
   const holder = {};
@@ -143,7 +143,7 @@ test("idempotency key changes only when the request content changes", async () =
 test("v4 maintenance tries v3 once, then falls back to asking for v2", async () => {
   const models = []; let v3ok = true;
   const c = load(["let v3Works"], {
-    acceptV2: false, isV2OnlyError: (e) => /v2/.test(e.message), askAcceptV2: async () => false, crypto: { randomUUID: () => "k" },
+    acceptV2: false, jobModels: new Map(), isV2OnlyError: (e) => /v2/.test(e.message), askAcceptV2: async () => false, crypto: { randomUUID: () => "k" },
     apiFetch: async (_u, o) => { const m = JSON.parse(o.body).args.model; models.push(m); const bad = m.includes("v4") || (m.includes("v3") && !v3ok);
       return { ok: !bad, json: async () => (bad ? { error: "v2 only" } : { jobId: "j" }) }; }
   });
@@ -180,4 +180,35 @@ test("loading the same file twice never duplicates lines", () => {
   c.addSingleEntries([{ name: "b.txt", text: "3" }]); c.addSingleEntries([{ name: "b.txt", text: "3" }]);
   assert.equal(state.items.length, 3);
   assert.deepEqual(state.batchFiles.map((f) => f.name), ["a", "b"]);
+});
+
+for (const kind of ["line", "file"]) {
+  test(`${kind}: stuck job on a model under maintenance is recreated even with auto-retry off`, async () => {
+    const tries = {};
+    const { items, run } = setup(kind, false, async (item) => {
+      tries[item.part] = (tries[item.part] || 0) + 1;
+      if (item.part === 1 && tries[1] === 1) throw Object.assign(new Error("stuck"), { requeue: true });
+      item.status = "Done";
+    });
+    await run();
+    assert.equal(tries[1], 2);
+    assert.ok(items.every((i) => i.status === "Done"));
+  });
+}
+
+test("only jobs on a model under maintenance count as stuck, after one minute", () => {
+  const ctx = { acceptV2: false, v3Works: null, fallbackAt: 0 };
+  vm.createContext(ctx);
+  vm.runInContext(["function maintainedModel(", "function isStuckJob("].map(grab).join("\n"), ctx);
+  const t = 1_000_000;
+  assert.equal(ctx.isStuckJob("queued", "eleven_v4_b", t), false); // chưa đổi model
+  ctx.v3Works = true; ctx.fallbackAt = t;
+  assert.equal(ctx.isStuckJob("queued", "eleven_v4_b", t + 30_000), false); // chưa đủ 1 phút
+  assert.equal(ctx.isStuckJob("queued", "eleven_v4_b", t + 61_000), true);
+  assert.equal(ctx.isStuckJob("rendering", "eleven_v4_b", t + 61_000), false);
+  assert.equal(ctx.isStuckJob("queued", "eleven_v3_b", t + 61_000), false); // v3 đang chạy được
+  ctx.acceptV2 = true;
+  assert.equal(ctx.isStuckJob("queued", "eleven_v3_b", t + 61_000), true);
+  assert.equal(ctx.isStuckJob("queued", "v2", t + 61_000), false);
+  assert.equal(ctx.isStuckJob("queued", "eleven_multilingual_v2", t + 61_000), false);
 });

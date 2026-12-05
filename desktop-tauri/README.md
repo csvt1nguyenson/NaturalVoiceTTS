@@ -6,9 +6,7 @@ mở app, dán API key AIVIE và bấm Kết nối. Không cần cài Node hay f
 ## Cấu trúc
 
 - Giao diện: React trong `../app`, Tauri tự build ra `../app/dist`.
-- Backend: `../app/server.js` được bundle bằng esbuild rồi đóng thành 1 exe (Node SEA)
-  tại `src-tauri/binaries/naturalvoice-server-x86_64-pc-windows-msvc.exe`. Tauri khởi động
-  nó làm sidecar trên cổng ngẫu nhiên và tắt khi đóng app.
+- Backend: Rust trong `src-tauri/src/backend.rs` (giao diện gọi qua `invoke("api")`).
 - ffmpeg: `src-tauri/resources/ffmpeg.exe` được đóng kèm.
 - Config (API key): `%APPDATA%\vn.kavomedia.naturalvoice\local-config.json`
 - Output mặc định: `Documents\NaturalVoice`
@@ -27,4 +25,4 @@ Installer: `src-tauri\target\release\bundle\nsis\NaturalVoice_1.0.0_x64-setup.ex
 
 Chạy thử không cài: `npm run dev`.
 
-Chỉ build lại backend (sau khi sửa `server.js`): `npm run build:server`.
+
