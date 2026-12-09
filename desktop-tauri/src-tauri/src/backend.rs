@@ -479,7 +479,12 @@ impl Backend {
         let tool = body.get("tool").and_then(Value::as_str).filter(|t| *t == "create_lines_job").unwrap_or("create_tts_job");
         let result = self.call_tool(tool, args).await?;
         let job_id = find_job_id(&result).ok_or("AIVIE không trả job_id.")?;
-        self.render_jobs.lock().unwrap().insert(job_id.clone(), RenderJob { filename: filename.clone(), full_path, downloaded: false });
+        {
+            let mut jobs = self.render_jobs.lock().unwrap();
+            // Render lại một clip: quên job cũ đã tải của clip đó, để tải bù không lấy nhầm bản cũ.
+            jobs.retain(|_, j| !(j.downloaded && j.full_path == full_path));
+            jobs.insert(job_id.clone(), RenderJob { filename: filename.clone(), full_path, downloaded: false });
+        }
         Ok(json!({ "jobId": job_id, "status": "queued", "filename": filename, "result": result }))
     }
 
@@ -563,6 +568,23 @@ impl Backend {
 
     // ---------- Join / SRT ----------
 
+    /// Clip đã render xong mà file không còn trên đĩa: tải lại từ job cũ (không tạo job mới) trước khi ghép.
+    async fn fetch_missing_clips(&self, body: &Value) {
+        let folder = body.get("outputFolder").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("single-import");
+        let target_dir = self.resolve_target_directory(folder);
+        for item in body.get("items").and_then(Value::as_array).into_iter().flatten() {
+            let path = target_dir.join(format!("{}.mp3", safe_name(&item.get("part").map(value_to_string).unwrap_or_default())));
+            if path.exists() {
+                continue;
+            }
+            let job = downloaded_job(&self.render_jobs.lock().unwrap(), &path);
+            if let Some(job_id) = job {
+                // Lỗi tải thì bỏ qua: bước ghép sẽ báo "Thiếu clip".
+                let _ = self.download_job_audio(&job_id, &path).await;
+            }
+        }
+    }
+
     fn join_mp3_and_srt(&self, body: &Value) -> ApiResult {
         let output_folder = body.get("outputFolder").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("single-import");
         let target_dir = self.resolve_target_directory(output_folder);
@@ -581,6 +603,12 @@ impl Backend {
             if !files.is_empty() && self.ffmpeg.exists() && files.iter().all(|p| p.exists()) {
                 return self.join_with_gap(&items, &files, gap, &base, &target_dir, &parent_dir, body);
             }
+        }
+
+        // Có clip nhưng không đủ: dừng, không ghép bản thiếu lời. Chưa có clip nào thì chỉ tạo SRT.
+        let missing = missing_clips(&items.iter().map(clip).collect::<Vec<_>>());
+        if !missing.is_empty() {
+            return Err(format!("Thiếu clip {} trong {}. Chưa ghép; render lại dòng đó rồi ghép.", missing.join(", "), target_dir.display()));
         }
 
         let mut cursor = 0.0f64;
@@ -841,7 +869,10 @@ impl Backend {
                     .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
                 self.poll_many(&ids).await
             }
-            "/api/join" => self.join_mp3_and_srt(&body),
+            "/api/join" => {
+                self.fetch_missing_clips(&body).await;
+                self.join_mp3_and_srt(&body)
+            }
             "/api/open-output" => {
                 let mut target = self.resolve_target_directory(&s("outputFolder").unwrap_or_default());
                 // Thư mục chưa có (chưa render) thì mở thư mục cha gần nhất đang tồn tại, không tạo thư mục rỗng.
@@ -1154,6 +1185,18 @@ fn collect_files(root: &Path, current: &Path, exts: &[String], found: &mut Vec<(
     Ok(())
 }
 
+fn downloaded_job(jobs: &HashMap<String, RenderJob>, path: &Path) -> Option<String> {
+    jobs.iter().find(|(_, j)| j.downloaded && j.full_path == path).map(|(id, _)| id.clone())
+}
+
+/// Số của các clip bị thiếu, chỉ khi đã có ít nhất một clip khác.
+fn missing_clips(files: &[PathBuf]) -> Vec<String> {
+    if !files.iter().any(|p| p.exists()) {
+        return vec![];
+    }
+    files.iter().filter(|p| !p.exists()).filter_map(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).collect()
+}
+
 fn srt_time(total_seconds: f64) -> String {
     let total_ms = (total_seconds * 1000.0).round().max(0.0) as u64;
     let ms = total_ms % 1000;
@@ -1230,6 +1273,26 @@ mod tests {
         assert!(reached_aivie("V3 và V4 đang được nguồn ElevenLabs bảo trì, nên giọng sẽ được render bằng v2. Nhấn Đồng ý để tiếp tục."));
         assert!(reached_aivie("MCP HTTP 409: job.model_v2_only"));
         assert!(!reached_aivie("MCP request lỗi: error sending request for url"));
+    }
+
+    #[test]
+    fn join_refuses_a_missing_clip() {
+        let dir = std::env::temp_dir().join(format!("nv-missing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files: Vec<PathBuf> = (1..=3).map(|i| dir.join(format!("{i}.mp3"))).collect();
+        assert!(missing_clips(&files).is_empty()); // chưa render clip nào: chỉ tạo SRT
+        std::fs::write(&files[0], "a").unwrap();
+        std::fs::write(&files[2], "c").unwrap();
+        assert_eq!(missing_clips(&files), vec!["2"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn finds_the_finished_job_of_a_lost_clip() {
+        let job = |path: &str, downloaded| RenderJob { filename: String::new(), full_path: PathBuf::from(path), downloaded };
+        let jobs = HashMap::from([("failed".to_string(), job("a/5.mp3", false)), ("done".to_string(), job("a/5.mp3", true))]);
+        assert_eq!(downloaded_job(&jobs, Path::new("a/5.mp3")).as_deref(), Some("done"));
+        assert_eq!(downloaded_job(&jobs, Path::new("a/6.mp3")), None);
     }
 
     #[test]

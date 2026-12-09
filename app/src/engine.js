@@ -875,8 +875,8 @@ async function cancelLeftoverJobs() {
   log(`Đã huỷ ${done.reduce((a, b) => a + b, 0)}/${ids.length} job còn chạy từ lần mở app trước.`);
 }
 async function pollActiveJobs() {
-  pollerTimer = null;
-  if (!activeJobs.size) return;
+  // pollerTimer giữ nguyên tới khi hỏi xong: nếu không, job mới mở lượt hỏi thứ hai chạy chồng, cùng tải một file.
+  if (!activeJobs.size) { pollerTimer = null; return; }
   if (state.pausedUntil > Date.now()) { pollerTimer = setTimeout(pollActiveJobs, 5000); return; }
   const ids = Array.from(activeJobs.keys());
   try {
@@ -911,7 +911,7 @@ async function pollActiveJobs() {
     else log(`Poll lỗi: ${error.message}`);
   }
   saveOpenJobs();
-  if (activeJobs.size) pollerTimer = setTimeout(pollActiveJobs, POLL_EVERY_MS);
+  pollerTimer = activeJobs.size ? setTimeout(pollActiveJobs, POLL_EVERY_MS) : null;
 }
 
 // AIVIE báo "Thử lại sau N giây": nghỉ đúng N giây, đếm ngược trên thanh trạng thái.
@@ -1388,6 +1388,10 @@ async function joinItems(items = visibleItems(), includeMp3 = true) {
   const data = await response.json();
   if (!response.ok || data.error) {
     log(data.error || "Join Mp3 & Tạo srt lỗi.");
+    // Thiếu clip: đánh dấu đúng dòng đó là lỗi để "Chạy lại lỗi" tạo lại.
+    const missing = /Thiếu clip ([\d, ]+)/.exec(data.error || "")?.[1].split(",").map(Number) || [];
+    for (const item of items) if (missing.includes(Number(item.part))) { item.status = "Error"; item.error = "Thiếu file audio"; }
+    if (missing.length) { renderBatchFiles(); renderRows(); }
     return;
   }
   log(`Đã tạo SRT: ${data.srt} (tại ${data.parentDir || data.targetDir || data.folder})`);
