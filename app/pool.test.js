@@ -98,6 +98,7 @@ for (const stopped of [true, false]) {
     const joined = [];
     const state = { running: false, batchFiles: files, items };
     const c = load(["async function runBatchJobs("], {
+      state, beginRun: () => { state.running = true; return 1; }, endRun: () => { state.running = false; },
       state, $: () => ({ value: "create_tts_job", checked: true }), validateVoiceModel: async () => true,
       renderMode: () => "line", normalizeSourceItems() {}, isDone: (i) => i.status === "Done", concurrency: () => 4, fileStatus: () => "",
       joinItems: async (q) => { joined.push(q[0].source); },
@@ -211,4 +212,18 @@ test("only jobs on a model under maintenance count as stuck, after one minute", 
   assert.equal(ctx.isStuckJob("queued", "eleven_v3_b", t + 61_000), true);
   assert.equal(ctx.isStuckJob("queued", "v2", t + 61_000), false);
   assert.equal(ctx.isStuckJob("queued", "eleven_multilingual_v2", t + 61_000), false);
+});
+
+test("an old stopped run ending late does not stop the new run", () => {
+  const at = src.indexOf("let runSeq = 0;");
+  const ctx = { state: { running: false, batchMode: false } };
+  vm.createContext(ctx);
+  vm.runInContext(src.slice(at, src.indexOf("\n\n", at)) + "\nthis.beginRun = beginRun; this.endRun = endRun;", ctx);
+  const old = ctx.beginRun();
+  ctx.state.running = false; // Stop
+  const fresh = ctx.beginRun(); // chạy lượt mới sau khi xoá danh sách
+  ctx.endRun(old); // lượt cũ xong muộn
+  assert.equal(ctx.state.running, true);
+  ctx.endRun(fresh);
+  assert.equal(ctx.state.running, false);
 });

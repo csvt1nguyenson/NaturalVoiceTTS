@@ -40,11 +40,12 @@ function Header() {
       <div className="flex items-baseline gap-3">
         <span className="text-[16px] font-bold">NaturalVoice</span>
         <span className="text-xs text-muted-foreground">{ui.appVersion}</span>
-        <span className="text-xs text-muted-foreground">Text &amp; subtitle sang giọng nói qua AIVIE</span>
+        <span className="text-xs text-muted-foreground">Text &amp; subtitle sang giọng nói qua AIVIE hoặc SonicVoice</span>
       </div>
       <div className="flex items-center gap-4 text-sm text-muted-foreground">
         <span>Credit <strong className="text-foreground">{ui.credit}</strong></span>
         <span>Render đồng thời <strong className="text-foreground">{ui.concurrentLimit}</strong></span>
+        <Btn title="Đổi nhà cung cấp" onClick={actions.switchProvider}>{ui.provider === "sonic" ? "SonicVoice" : "AIVIE"} ⇄</Btn>
         <Badge variant="secondary" className={CONNECTION[ui.connection.kind]}>● {ui.connection.text}</Badge>
       </div>
     </header>
@@ -94,10 +95,10 @@ function OwnKey({ children }) { useStore(); return <div hidden={!state.ui.ownKey
 
 const Sidebar = memo(function Sidebar() {
   return (
-    <aside className="min-h-0 overflow-y-auto border-r">
-      <Fold id="key" title="Key AIVIE">
+    <aside className="min-h-0 overflow-x-hidden overflow-y-auto border-r">
+      <Fold id="key" title={<Text get={() => `Key ${state.ui.provider === "sonic" ? "SonicVoice" : "AIVIE"}`} />}>
         <Field label="Endpoint"><Input id="mcpUrl" defaultValue="https://app.aivie.pro/api/v1/mcp" /></Field>
-        <Field label="API key · mỗi dòng một key, tối đa 10"><Textarea id="apiKey" rows={3} spellCheck={false} className="resize-none font-mono text-xs" style={{ WebkitTextSecurity: "disc" }} placeholder={"aiv_…\naiv_…"} /></Field>
+        <Field label="API key · mỗi dòng một key, tối đa 10"><Textarea id="apiKey" rows={3} spellCheck={false} className="resize-none font-mono text-xs" style={{ WebkitTextSecurity: "disc" }} placeholder={"aiv_… hoặc wp_…\n(mỗi dòng một key)"} /></Field>
         <div className="flex gap-1.5">
           <Btn variant="default" className="flex-1" onClick={actions.connect}>Kết nối</Btn>
           <Btn onClick={actions.saveKey}>Lưu key</Btn>
@@ -153,10 +154,10 @@ const Sidebar = memo(function Sidebar() {
         <Field label="Khoảng lặng giữa các câu khi ghép (giây)" title="0.5: đọc liền mạch. 4: chừa chỗ chèn nhạc (4K documentary)."><Input id="joinGap" type="number" min="0" max="60" step="0.1" defaultValue="0.5" /></Field>
         <Check id="loopMode" label="Tự chạy lại khi lỗi" />
         <Check id="autoSplit" label="Tự tách câu file lẻ" />
-        <Check id="estimateBeforeRender" label="Ước tính credit trước khi render" />
+        <Check id="estimateBeforeRender" label="Ước tính credit trước" />
         <div className="grid grid-cols-2 gap-2">
           <Field label="Job song song"><Select id="concurrency" defaultValue="3">{[1, 2, 3, 4, 5].map((n) => <option key={n}>{n}</option>)}</Select></Field>
-          <Field label="Delay giữa 2 job (giây)"><Input id="callDelay" type="number" min="0" max="60" step="0.5" defaultValue="2" /></Field>
+          <Field label="Delay 2 job (giây)"><Input id="callDelay" type="number" min="0" max="60" step="0.5" defaultValue="2" /></Field>
           <Field label="Ký tự tách"><Input id="splitChars" defaultValue=".,?!?。" /></Field>
           <Field label="Max credit"><Input id="maxCredits" type="number" min="1" placeholder="∞" /></Field>
         </div>
@@ -356,8 +357,8 @@ function StatusBar() {
   return (
     <footer className="flex items-center gap-3 border-t px-4 text-xs text-muted-foreground">
       <span className="font-medium text-foreground">{ui.statusLabel}</span>
-      <span>{done} / {items.length} dòng · File {s.filesDone} / {s.files} · {items.filter(selectors.isActive).length} job đang render</span>
-      <span title="AIVIE cho mỗi key 60 job mỗi giờ. App đổi key ở lượt 59 để không bị khoá.">· Lượt tạo job {ui.quota?.total ? `${ui.quota.used}/${ui.quota.total} giờ này` : "-"}</span>
+      <span>{done} / {items.length} dòng · File {s.filesDone} / {s.files} · {items.filter(selectors.isActive).length} dòng đang render</span>
+      {ui.provider !== "sonic" && <span title="AIVIE cho mỗi key 60 job mỗi giờ. App đổi key ở lượt 59 để không bị khoá.">· Lượt tạo job {ui.quota?.total ? `${ui.quota.used}/${ui.quota.total} giờ này` : "-"}</span>}
       <span className="ml-auto truncate">{ui.statusOutput}</span>
     </footer>
   );
@@ -372,7 +373,22 @@ const Dialog = ({ title, desc, children, footer, onEscape }) => (
 );
 function Dialogs() {
   useStore();
-  const { modal, update, voiceToSave, confirm } = state.ui;
+  const { modal, update, voiceToSave, confirm, providerPick } = state.ui;
+  if (providerPick) return (
+    <Dialog title="Chọn nhà cung cấp giọng" desc="Mỗi nhà cung cấp có key và số dư riêng. Đổi lại bất cứ lúc nào bằng nút ở góc trên." onEscape={() => providerPick.choose(providerPick.current)} footer={null}>
+      <div className="grid grid-cols-2 gap-3">
+        {[["aivie", "AIVIE", "Từng dòng hoặc cả file", "60 job/giờ mỗi key, xoay nhiều key", "#3b82f6"], ["sonic", "SonicVoice", "Cả file 1 job", "Tự tách đoạn, tính theo ký tự", "#f59e0b"]].map(([id, name, line1, line2, color]) => (
+          <button key={id} type="button" autoFocus={providerPick.current === id} onClick={() => providerPick.choose(id)}
+            style={{ "--c": color, borderTopColor: color, boxShadow: providerPick.current === id ? `0 0 0 1px ${color}` : undefined }}
+            className="flex flex-col items-start gap-1 rounded-lg border border-t-4 p-4 text-left outline-none transition-colors hover:bg-[color-mix(in_srgb,var(--c)_14%,transparent)] focus-visible:ring-2 focus-visible:ring-ring">
+            <span className="flex w-full items-center justify-between text-base font-semibold"><span className="flex items-center gap-2"><span className="size-2.5 rounded-full" style={{ background: color }} />{name}</span>{providerPick.current === id && <Badge style={{ background: color, color: "#000" }}>Đang dùng</Badge>}</span>
+            <span className="text-sm">{line1}</span>
+            <span className="text-xs text-muted-foreground">{line2}</span>
+          </button>
+        ))}
+      </div>
+    </Dialog>
+  );
   if (modal) return (
     <Dialog title="Render bằng Multilingual v2?" desc={modal.message} footer={<><Btn onClick={modal.cancel}>Huỷ</Btn><Btn variant="default" onClick={modal.confirm}>Đồng ý</Btn></>}>
       <p className="text-xs text-muted-foreground">Đồng ý: áp dụng cho mọi dòng còn lại tới khi đóng app; audio tag như [pause] sẽ bị bỏ vì v2 đọc thành tiếng. Huỷ: dừng lần chạy này.</p>
@@ -401,10 +417,12 @@ function Dialogs() {
 
 export default function App() {
   useEffect(() => { boot(); bootUpdate(); }, []);
+  useStore();
+  document.documentElement.dataset.provider = state.ui.provider === "sonic" ? "sonic" : "aivie";
   return (
     <div className="grid h-full grid-rows-[44px_minmax(0,1fr)_28px]">
       <Header />
-      <div className="grid min-h-0 grid-cols-[320px_minmax(0,1fr)]">
+      <div className="grid min-h-0 grid-cols-[340px_minmax(0,1fr)]">
         <Sidebar />
         <Main />
       </div>

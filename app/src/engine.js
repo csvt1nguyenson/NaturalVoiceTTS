@@ -11,7 +11,7 @@ export const state = {
   concurrentLimit: 0,
   batchMode: false,
   pausedUntil: 0,
-  ui: { logs: [], logCount: 0, connection: { kind: "off", text: "Chưa kết nối" }, credit: "-", concurrentLimit: "-", quota: null, statusLabel: "Sẵn sàng", statusOutput: "", voiceMeta: "Chưa chọn voice.", keyHint: "Key lưu trên máy này.", savedVoices: [], voiceToSave: null, confirm: null, run: null, lastRun: "", jobs: [], jobsOpen: false, modal: null, update: null }
+  ui: { logs: [], logCount: 0, connection: { kind: "off", text: "Chưa kết nối" }, credit: "-", concurrentLimit: "-", quota: null, statusLabel: "Sẵn sàng", statusOutput: "", voiceMeta: "Chưa chọn voice.", keyHint: "Key lưu trên máy này.", provider: "aivie", providerPick: null, savedVoices: [], voiceToSave: null, confirm: null, run: null, lastRun: "", jobs: [], jobsOpen: false, modal: null, update: null }
 };
 const listeners = new Set();
 let version = 0, scheduled = false;
@@ -93,9 +93,9 @@ async function pollServerLogs() {
 }
 
 
-const ACTIVE = new Set(["Creating job", "Waiting AIVIE", "Rendering", "Processing"]);
+const ACTIVE = new Set(["Creating job", "Waiting AIVIE", "Waiting Sonic", "Rendering", "Processing"]);
 function isDone(item) { return item.status === "Done" || item.status === "Done (no audio)"; }
-function isActive(item) { return ACTIVE.has(item.status) || /^AIVIE /.test(item.status || ""); }
+function isActive(item) { return ACTIVE.has(item.status) || /^(AIVIE|Sonic) /.test(item.status || ""); }
 
 function updateTitle() { updateStatusBar(); notify(); }
 
@@ -110,7 +110,7 @@ function statusView(status, error) {
   const s = String(status || "Queued");
   if (isDone({ status: s })) return { kind: "done", label: "Done", title: error || s };
   if (s === "Error") return { kind: "error", label: "Lỗi", title: error || s };
-  const labels = { "Creating job": "Đang tạo job", "Waiting AIVIE": "AIVIE queued", "AIVIE queued": "AIVIE queued", "Rendering": "Đang render", "AIVIE rendering": "Đang render", "Processing": "Đang render", "AIVIE finalizing": "Chờ audio" };
+  const labels = { "Creating job": "Đang tạo job", "Waiting AIVIE": "AIVIE queued", "AIVIE queued": "AIVIE queued", "Waiting Sonic": "Sonic queued", "Rendering": "Đang render", "AIVIE rendering": "Đang render", "Processing": "Đang render", "AIVIE finalizing": "Chờ audio" };
   return s in labels || s.startsWith("AIVIE ") ? { kind: "run", label: labels[s] || s.slice(6), title: error || s } : { kind: "queued", label: "Chờ", title: error || s };
 }
 
@@ -282,6 +282,9 @@ function applyVoice(voice) {
       syncOwnKeyFields();
     }
   }
+  // Sonic gửi ngôn ngữ theo ô Ngôn ngữ: chọn voice thì ô tự đổi theo tiếng gốc của voice (nếu có trong danh sách).
+  const voiceLang = String(voice.language || "").toLowerCase().split(/[-_]/)[0];
+  if (state.ui.provider === "sonic" && voiceLang && $("language") && [...$("language").options].some((o) => o.value === voiceLang)) $("language").value = voiceLang;
   const gender = voice.gender === "male" ? "nam" : voice.gender === "female" ? "nữ" : voice.gender || "";
   const meta = [voice.language ? `Ngôn ngữ gốc <strong class="font-medium text-ink-2">${escapeHtml(voice.language)}</strong>` : "", gender, models.length ? `chạy được ${escapeHtml(models.join(", "))}` : ""].filter(Boolean).join(" · ");
   state.ui.voiceMeta = [voice.language ? `Ngôn ngữ gốc ${voice.language}` : "", gender, models.length ? `chạy được ${models.join(", ")}` : ""].filter(Boolean).join(" · ") || "Chưa chọn voice."; notify();
@@ -587,7 +590,7 @@ function buildArgs(text) {
       args.voice_params = { speed: Number($("speed").value) };
       // Chỉ gửi language trong voice_params cho model KHÔNG phải ElevenLabs
       const isElevenLabs = modelVal.includes("eleven");
-      if (!isElevenLabs && $("language").value && $("language").value !== "auto") {
+      if ((!isElevenLabs || state.ui.provider === "sonic") && $("language").value && $("language").value !== "auto") {
         args.voice_params.language = $("language").value;
       }
     }
@@ -611,10 +614,12 @@ async function refreshBalance() {
   state.ui.credit = data.balance ?? data.credits ?? data.aivie_credits ?? "-";
   const limit = Number(data.concurrent_render_limit ?? data.concurrent_limit ?? data.concurrency_limit ?? data.concurrency ?? 0);
   state.concurrentLimit = limit; state.ui.concurrentLimit = limit || "-";
-  if (limit > 0 && $("concurrency")) {
+  // Sonic không báo số job song song tối đa: cho chọn tới 10, bị giới hạn thì lỗi 429 và app tự chờ.
+  const max = limit > 0 ? Math.min(limit, 10) : (state.ui.provider === "sonic" ? 10 : 0);
+  if (max > 0 && $("concurrency")) {
     const sel = $("concurrency"), current = Number(sel.value) || 3;
-    sel.innerHTML = Array.from({ length: Math.min(limit, 10) }, (_, i) => `<option value="${i + 1}">${i + 1}</option>`).join("");
-    sel.value = String(Math.min(current, limit));
+    sel.innerHTML = Array.from({ length: max }, (_, i) => `<option value="${i + 1}">${i + 1}</option>`).join("");
+    sel.value = String(Math.min(current, max));
   }
   log("Balance: " + state.ui.credit + " credits."); notify();
 }
@@ -895,7 +900,7 @@ async function pollActiveJobs() {
         entry.reject(new Error(`AIVIE báo job ${id} đã xong nhưng không trả audio. Nếu đang dùng create_lines_job, hãy đổi sang create_tts_job.`));
       }
       else {
-        entry.item.status = r.status === "rendering" ? "Rendering" : `AIVIE ${r.status}`;
+        entry.item.status = r.status === "rendering" ? "Rendering" : `${state.ui.provider === "sonic" ? "Sonic" : "AIVIE"} ${r.status}`;
         // Kẹt hàng chờ: huỷ trên AIVIE để trả chỗ, rồi tạo lại (bằng model mới nếu vừa đổi vì bảo trì).
         const stuck = isStuckJob(r.status, jobModels.get(id), Date.now());
         if (stuck || Date.now() - entry.since > 15 * 60 * 1000) {
@@ -942,6 +947,7 @@ function usingLinesTool() { return $("toolSelect")?.value === "create_lines_job"
 function isAivieTtsTool() { return ["create_tts_job", "create_lines_job"].includes($("toolSelect")?.value); }
 // create_lines_job luôn chạy theo kiểu "cả file trong 1 job"; create_tts_job theo ô Cách render.
 function renderMode() {
+  if (state.ui.provider === "sonic") return "file"; // Sonic: gửi cả file, server tự tách đoạn
   if (usingLinesTool()) return "file";
   return $("renderMode")?.value === "line" ? "line" : "file";
 }
@@ -989,9 +995,49 @@ function parentFolderOf(outputFolder) {
   return idx > 0 ? f.slice(0, idx) : "";
 }
 
+// SonicVoice: cả file trong 1 request, server tách từng đoạn thành 1 file; app lưu đoạn N thành N.mp3 rồi ghép như chế độ từng dòng.
+// Sonic nhận tối đa 200 đoạn và 300.000 ký tự mỗi job: file dài thì chia thành nhiều job, chạy lần lượt.
+const SONIC_MAX_ITEMS = 200, SONIC_MAX_CHARS = 250000;
+function sonicChunks(items) {
+  const out = []; let cur = [], chars = 0;
+  for (const item of items) {
+    const n = String(item.text || "").length;
+    if (cur.length && (cur.length >= SONIC_MAX_ITEMS || chars + n > SONIC_MAX_CHARS)) { out.push(cur); cur = []; chars = 0; }
+    cur.push(item); chars += n;
+  }
+  if (cur.length) out.push(cur);
+  return out;
+}
+async function renderFileSplit(items, label) {
+  const first = items[0];
+  const base = fileStem(first.fileName || first.source || "output");
+  const chunks = sonicChunks(items);
+  for (const [n, chunk] of chunks.entries()) {
+    const head = chunk[0];
+    const args = { ...buildArgs(""), title: base.slice(0, 120) };
+    delete args.text; args.texts = chunk.map((i) => String(i.text).trim());
+    for (const item of chunk) item.status = "Creating job";
+    renderBatchFiles(); renderRows();
+    const request = { tool: "create_tts_job", args, outputFolder: head.outputFolder || "single-import", clipNumber: `${base}_split${n}`, fileBaseName: base, clips: chunk.map((i) => i.part) };
+    const jobId = await startOrResume(head, request, "fileJobKey", null);
+    log(`Sonic job ${jobId}: ${label}${chunks.length > 1 ? ` phần ${n + 1}/${chunks.length}` : ""} (${chunk.length} đoạn), queued`);
+    for (const item of chunk) { item.status = "Waiting Sonic"; item.jobId = jobId; }
+    renderBatchFiles(); renderRows();
+    const polled = await waitForPendingJob(head, jobId, { set status(v) { for (const item of chunk) item.status = v; } });
+    const clips = polled.saved?.clips || [];
+    chunk.forEach((item, i) => { item.status = "Done"; item.output = `${item.part}.mp3`; item.fullPath = clips[i] || ""; });
+  }
+  log(`${label}: Done, ${items.length} đoạn.`);
+  renderBatchFiles(); renderRows();
+  if (!$("autoSrt").checked) return;
+  const all = state.items.filter((i) => i.source === first.source);
+  if (all.every(isDone)) await joinItems(all, true);
+}
+
 // Render toàn bộ dòng của một file bằng MỘT create_tts_job (AIVIE nhận tới 100.000 ký tự).
 // Kết quả: <tên file>_full.mp3 ở thư mục cha + .srt căn theo thời lượng thật.
 async function renderWholeFile(items, label) {
+  if (state.ui.provider === "sonic") return renderFileSplit(items, label);
   const first = items[0];
   const base = fileStem(first.fileName || first.source || "output");
   const fullText = items.map((i) => String(i.text || "").trim()).filter(Boolean).join("\n\n");
@@ -1169,7 +1215,7 @@ async function retryItems(items, all = false) {
   if (!targets.length) return log("Không có dòng lỗi để chạy lại.");
   if (!await validateVoiceModel()) return;
   targets.forEach((item) => { item.status = "Queued"; item.error = ""; });
-  state.running = true; state.batchMode = true;
+  const run = beginRun(); state.batchMode = true;
   renderBatchFiles(); renderRows(); updateStatusBar();
   const label = fileStem(targets[0].fileName || targets[0].source || "");
   log(`Chạy lại ${targets.length} dòng${all ? "" : " lỗi"} của ${label}.`);
@@ -1181,7 +1227,7 @@ async function retryItems(items, all = false) {
       await runPool(targets, label);
     }
   } finally {
-    state.running = false; state.batchMode = false;
+    endRun(run);
     updateStatusBar();
   }
   if (renderMode() === "line" && $("autoSrt").checked) {
@@ -1195,6 +1241,11 @@ async function retryItems(items, all = false) {
   renderBatchFiles(); renderRows();
 }
 
+// Mỗi lượt chạy có số riêng: lượt cũ (đã Stop, còn job dở) kết thúc muộn không được tắt cờ của lượt mới.
+let runSeq = 0;
+const beginRun = () => { state.running = true; return ++runSeq; };
+const endRun = (run) => { if (run === runSeq) { state.running = false; state.batchMode = false; } };
+
 async function startQueue() {
   if (state.running) return log("Đang có queue chạy, bỏ qua lần bấm trùng.");
   if (!$("toolSelect").value) return log("Chưa kết nối AIVIE.");
@@ -1202,7 +1253,7 @@ async function startQueue() {
   if (state.activeSource) normalizeSourceItems(state.activeSource);
   const queue = visibleItems();
   if (!queue.length) return log("Subtitles chưa có dòng nào để chạy.");
-  state.running = true; state.batchMode = false;
+  const run = beginRun(); state.batchMode = false;
   updateStatusBar();
   let result;
   if (renderMode() === "file") {
@@ -1217,7 +1268,7 @@ async function startQueue() {
     log(`Bắt đầu ${queue.length} dòng, ${concurrency()} job song song.`);
     result = await runPool(queue, "Subtitles");
   }
-  state.running = false;
+  endRun(run);
   updateStatusBar();
   log(`Xong: ${result.ok} thành công, ${result.failed} lỗi.`);
 }
@@ -1227,7 +1278,7 @@ async function runBatchJobs() {
   if (!$("toolSelect").value) return log("Chưa kết nối AIVIE.");
   if (!await validateVoiceModel()) return;
   if (!state.batchFiles.length) return log("Batch Job chưa có file nào.");
-  state.running = true; state.batchMode = true;
+  const run = beginRun(); state.batchMode = true;
   updateStatusBar();
   if (renderMode() === "file") {
     for (const file of state.batchFiles) normalizeSourceItems(file.source);
@@ -1237,7 +1288,7 @@ async function runBatchJobs() {
     })).filter((g) => g.items.length);
     log(`Batch: ${groups.length} file, mỗi file 1 job, ${concurrency()} file song song.`);
     const result = await runFilePool(groups);
-    state.running = false; state.batchMode = false;
+    endRun(run);
     updateStatusBar();
     log(result.failed ? `Batch xong, ${result.failed} file lỗi. Bấm "Chạy lại lỗi" để chạy lại.` : "Đã hoàn tất tất cả file. Audio đã lưu vào thư mục.");
     return;
@@ -1271,7 +1322,7 @@ async function runBatchJobs() {
     for (const q of queues.values()) finish(q); // ghi log cả part còn dở
     await Promise.all(joins);
   }
-  state.running = false; state.batchMode = false;
+  endRun(run);
   updateStatusBar();
   const errors = state.items.filter((item) => item.status === "Error").length;
   log(state.batchFiles.every((file) => fileStatus(file.source) === "Done")
@@ -1475,13 +1526,13 @@ function rerender(items) {
 }
 export const actions = {
   connect: safe(async () => { try { await connect(); await refreshBalance(); } catch (e) { setConnection("err", "Kết nối lỗi"); throw e; } }),
-  saveKey: safe(saveKey), clearKey: safe(clearKey), refreshBalance: safe(refreshBalance),
+  switchProvider: safe(switchProvider), saveKey: safe(saveKey), clearKey: safe(clearKey), refreshBalance: safe(refreshBalance),
   openJobs: safe(async () => { state.ui.jobsOpen = !state.ui.jobsOpen; notify(); if (state.ui.jobsOpen) await refreshJobs(); }),
   refreshJobs: safe(refreshJobs), cancelJob: safe(cancelJob), searchVoice: safe(searchVoiceLibrary), loadLibrary: safe(loadVoiceLibrary), addVoice: safe(addSelectedVoice),
   pickVoice: safe(async (index) => { const voice = state.voiceResults[Number(index)]; if (voice) applyVoice(await resolveLibraryVoice(voice)); }),
   pickBatchFolder: safe(async () => { if (!await pickBatchFolder()) $("batchFolderInput").click(); }),
   addBatchFiles: (files) => addBatchFolder(files), scanBatchPath: safe(scanBatchPath),
-  clearBatch: () => { if (state.running) return log("Đang chạy, hãy Stop trước khi xoá danh sách."); state.items = []; state.batchFiles = []; state.activeSource = ""; renderRows(); renderBatchFiles(); },
+  clearBatch: () => { state.running = false; state.items = []; state.batchFiles = []; state.activeSource = ""; renderRows(); renderBatchFiles(); },
   selectFile: (source) => { state.activeSource = source; renderRows(); renderBatchFiles(); },
   runBatch: runThenBalance(runBatchJobs), start: runThenBalance(startQueue), stop: stopAll, retryErrors, rerender, retryItem: runThenBalance((index) => retryItems([state.items[Number(index)]])),
   retryAll: runThenBalance(() => retryItems(state.items.filter((item) => item.status === "Error"))),
@@ -1503,7 +1554,53 @@ export const actions = {
   downloadAllAudio: safe(() => downloadAllAudio()), downloadSrt: safe(() => downloadSrt())
 };
 
+// ---------- Nhà cung cấp: AIVIE hoặc SonicVoice (mỗi bên có key riêng, lưu trên máy) ----------
+const PROVIDER_NAME = { aivie: "AIVIE", sonic: "SonicVoice" };
+function pickProvider(current) {
+  return new Promise((resolve) => {
+    state.ui.providerPick = { current, choose: (p) => { state.ui.providerPick = null; notify(); resolve(p); } };
+    notify();
+  });
+}
+async function applyProvider(data, want) {
+  if (data.provider !== want) {
+    const r = await apiFetch("/api/set-provider", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ provider: want }) });
+    const j = await r.json();
+    if (!r.ok || j.error) throw new Error(j.error || "Đổi nhà cung cấp lỗi");
+    data = await (await apiFetch("/api/status")).json();
+  }
+  state.ui.provider = data.provider || "aivie";
+  if ($("mcpUrl")) $("mcpUrl").value = data.url || "";
+  const rm = $("renderMode");
+  if (rm) { if (state.ui.provider === "sonic") rm.value = "file"; rm.disabled = state.ui.provider === "sonic"; rm.title = rm.disabled ? "SonicVoice luôn gửi cả file 1 job" : ""; }
+  if (state.ui.provider === "aivie") syncToolMode(false);
+  log(`Nhà cung cấp: ${PROVIDER_NAME[state.ui.provider]}.`);
+  return data;
+}
+async function startProvider(data) {
+  state.ui.credit = "-"; state.ui.jobsOpen = false; renderQuota({ keys: [], used: 0, total: 0, free: 0 });
+  if (data.hasSavedApiKey) {
+    await connect();
+    if (state.ui.provider === "aivie") await cancelLeftoverJobs();
+    await refreshBalance();
+    state.ui.keyHint = `Đang dùng ${data.keyCount || 1} key ${PROVIDER_NAME[state.ui.provider]} lưu trên máy. Dán danh sách key mới rồi bấm Lưu key để thay.`;
+  } else {
+    setConnection("off", "Chưa kết nối");
+    state.ui.keyHint = `Chưa có API key ${PROVIDER_NAME[state.ui.provider]}. Hãy nhập rồi bấm Lưu key.`;
+  }
+  notify();
+}
+async function switchProvider() {
+  if (state.running || activeJobs.size) return log("Đang có dòng chạy. Dừng hoặc chờ xong rồi mới đổi nhà cung cấp.");
+  const want = await pickProvider(state.ui.provider);
+  if (want === state.ui.provider) return;
+  let data = await (await apiFetch("/api/status")).json();
+  data = await applyProvider(data, want);
+  await startProvider(data);
+}
+
 async function bootConnection() {
+  let picked = false;
 
   setConnection("off", "Chưa kết nối");
   // Web: cho tải file về; desktop: file đã nằm trên máy nên ẩn hai nút tải.
@@ -1513,20 +1610,18 @@ async function bootConnection() {
   for (let attempt = 1; attempt <= 8; attempt += 1) {
     try {
       const response = await apiFetch("/api/status");
-      const data = await response.json();
+      let data = await response.json();
       state.outputDir = data.outputDir || "";
+      if (!picked) { const want = await pickProvider(data.provider || "aivie"); picked = true; data = await applyProvider(data, want); }
       updateStatusBar();
       log(`${IS_DESKTOP ? "Desktop" : `Web backend ${API_BASE}`} | Output: ${data.outputDir || "-"}`);
       if (data.hasSavedApiKey) {
         state.ui.keyHint = `Đang kết nối backend/API (lần ${attempt}/8)...`;
-        await connect();
-        await cancelLeftoverJobs();
-        await refreshBalance();
-        state.ui.keyHint = `Đang dùng ${data.keyCount || 1} key lưu trên máy. Dán danh sách key mới rồi bấm Lưu key để thay.`;
+        await startProvider(data);
         log("Tự động kết nối API thành công!");
         return;
       }
-      state.ui.keyHint = "Chưa có API key. Hãy nhập hoặc lưu key.";
+      await startProvider(data);
       return;
     } catch (err) {
       setConnection("busy", `Đang chờ backend (${attempt}/8)`);

@@ -11,9 +11,14 @@ use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
 
 const DEFAULT_MCP_URL: &str = "https://app.aivie.pro/api/v1/mcp";
+const SONIC_URL: &str = "https://sonicvoice.pro/api";
 
 #[derive(Clone)]
 struct McpSession {
+    /// "aivie" hoặc "sonic". Url/key của nhà cung cấp còn lại nằm trong stash_*.
+    provider: String,
+    stash_url: String,
+    stash_keys: Vec<String>,
     url: String,
     /// Key chính, dùng cho mọi lệnh không tạo job (list, get_job, link…).
     api_key: String,
@@ -30,6 +35,8 @@ struct RenderJob {
     full_path: PathBuf,
     /// Đã tải audio của job này chưa. Không dựa vào file có sẵn: render lại phải thay file cũ.
     downloaded: bool,
+    /// Job SonicVoice tách sẵn nhiều đoạn: file đích của từng đoạn, theo thứ tự.
+    clips: Vec<PathBuf>,
 }
 
 /// Lượt tạo job đã dùng của từng key (theo đuôi key), tính trong 1 giờ trượt.
@@ -80,6 +87,9 @@ impl Backend {
         let _ = std::fs::create_dir_all(&output_dir);
 
         let mut session = McpSession {
+            provider: "aivie".into(),
+            stash_url: SONIC_URL.into(),
+            stash_keys: vec![],
             url: DEFAULT_MCP_URL.into(),
             api_key: String::new(),
             keys: vec![],
@@ -105,6 +115,16 @@ impl Backend {
                 }
                 if let Some(first) = session.keys.first() {
                     session.api_key = first.clone();
+                }
+                if let Some(p) = cfg.get("provider").and_then(Value::as_str).filter(|p| *p == "sonic") {
+                    session.provider = p.into();
+                    session.stash_url = DEFAULT_MCP_URL.into();
+                }
+                if let Some(u) = cfg.get("stashUrl").and_then(Value::as_str).filter(|u| !u.is_empty()) {
+                    session.stash_url = u.into();
+                }
+                if let Some(arr) = cfg.get("stashKeys").and_then(Value::as_array) {
+                    session.stash_keys = arr.iter().filter_map(Value::as_str).filter(|k| !k.is_empty()).map(String::from).collect();
                 }
                 quota = load_quota(&cfg);
             }
@@ -155,7 +175,7 @@ impl Backend {
             let q = self.quota.lock().unwrap();
             (json!(q.used), json!(q.blocked))
         };
-        let v = json!({ "mcpUrl": s.url, "apiKey": s.api_key, "apiKeys": s.keys, "usage": used, "blocked": blocked });
+        let v = json!({ "provider": s.provider, "stashUrl": s.stash_url, "stashKeys": s.stash_keys, "mcpUrl": s.url, "apiKey": s.api_key, "apiKeys": s.keys, "usage": used, "blocked": blocked });
         // Ghi file tạm rồi đổi tên: tắt ngang lúc ghi không làm hỏng file đang chứa key.
         let path = self.config_path();
         let tmp = path.with_extension("json.tmp");
@@ -173,6 +193,9 @@ impl Backend {
     }
 
     async fn mcp_request_key(&self, key: &str, method: &str, params: Value) -> ApiResult {
+        if self.session.lock().unwrap().provider == "sonic" {
+            return self.sonic_request(key, method, params).await;
+        }
         let url = self.session.lock().unwrap().url.clone();
         let key = key.to_string();
         let payload = json!({
@@ -224,6 +247,137 @@ impl Backend {
         Ok(body.get("result").cloned().unwrap_or(body))
     }
 
+    async fn sonic(&self, key: &str, method: &str, path: &str, body: Option<Value>) -> ApiResult {
+        let base = self.session.lock().unwrap().url.trim_end_matches('/').to_string();
+        let mut req = match method { "POST" => self.client.post(format!("{base}{path}")), "DELETE" => self.client.delete(format!("{base}{path}")), _ => self.client.get(format!("{base}{path}")) };
+        req = req.header("X-API-Key", key);
+        if let Some(b) = body { req = req.json(&b); }
+        // GET không đổi dữ liệu nên an toàn để thử lại khi Cloudflare báo 502/503/504 thoáng qua.
+        let mut resp = req.try_clone();
+        let mut sent = req.send().await;
+        for wait in [2u64, 4] {
+            let bad = matches!(&sent, Ok(r) if matches!(r.status().as_u16(), 502 | 503 | 504));
+            match (bad && method == "GET", resp.take()) {
+                (true, Some(again)) => { tokio::time::sleep(Duration::from_secs(wait)).await; resp = again.try_clone(); sent = again.send().await; }
+                _ => break,
+            }
+        }
+        let resp = sent.map_err(|e| format!("Sonic request lỗi: {e}"))?;
+        let status = resp.status();
+        let text = resp.text().await.map_err(|e| e.to_string())?;
+        let v: Value = serde_json::from_str(&text).unwrap_or(json!({ "raw": text.chars().take(600).collect::<String>() }));
+        if !status.is_success() {
+            let m = v.get("detail").or(v.get("error")).or(v.get("message")).map(value_to_string).unwrap_or_else(|| v.to_string());
+            return Err(format!("Sonic HTTP {}: {}", status.as_u16(), m));
+        }
+        Ok(v)
+    }
+
+    /// Tạo job Sonic. Lỗi 502/503/504 (Cloudflare) có thể xảy ra dù Sonic đã nhận job: chờ rồi tìm job mới cùng tiêu đề
+    /// trước khi tạo lại, để không tạo trùng và bị trừ ký tự hai lần.
+    async fn sonic_create(&self, key: &str, body: Value, title: &str) -> ApiResult {
+        let ids = |v: &Value| -> Vec<String> {
+            v.get("items").and_then(Value::as_array).into_iter().flatten().filter_map(|j| j.get("id").and_then(Value::as_str).map(String::from)).collect()
+        };
+        let before = if title.is_empty() { vec![] } else { ids(&self.sonic(key, "GET", "/v1/tts/jobs?limit=20", None).await.unwrap_or(json!({}))) };
+        let mut last = String::new();
+        for attempt in 0..4u64 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_secs(3 * attempt)).await;
+                if !title.is_empty() {
+                    if let Ok(v) = self.sonic(key, "GET", "/v1/tts/jobs?limit=20", None).await {
+                        let found = v.get("items").and_then(Value::as_array).into_iter().flatten()
+                            .find(|j| j.get("title").and_then(Value::as_str) == Some(title) && j.get("id").and_then(Value::as_str).map(|i| !before.iter().any(|b| b == i)).unwrap_or(false));
+                        if let Some(j) = found {
+                            self.log(format!("Sonic đã nhận job {title} dù báo lỗi, dùng lại job đó."));
+                            return Ok(j.clone());
+                        }
+                    }
+                }
+            }
+            match self.sonic(key, "POST", "/v1/tts/jobs", Some(body.clone())).await {
+                Err(e) if ["HTTP 502", "HTTP 503", "HTTP 504"].iter().any(|c| e.contains(c)) => {
+                    self.log(format!("Sonic lỗi tạm ({e}), thử lại {}/3.", attempt + 1));
+                    last = e;
+                }
+                other => return other,
+            }
+        }
+        Err(last)
+    }
+
+    /// Trả lời các lệnh MCP kiểu AIVIE bằng REST của SonicVoice.
+    async fn sonic_request(&self, key: &str, method: &str, params: Value) -> ApiResult {
+        match method {
+            "initialize" => { self.sonic(key, "GET", "/v1/me/balance", None).await?; Ok(json!({ "protocolVersion": "sonic" })) }
+            "tools/list" => Ok(json!({ "tools": [{ "name": "create_tts_job", "description": "SonicVoice text to speech" }] })),
+            _ => {
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let a = params.get("arguments").cloned().unwrap_or(json!({}));
+                let s = |k: &str| a.get(k).map(value_to_string).unwrap_or_default();
+                let enc = |v: &str| v.replace('%', "%25").replace('&', "%26").replace(' ', "%20").replace('#', "%23").replace('?', "%3F");
+                let data = match name {
+                    "get_balance" => {
+                        let b = self.sonic(key, "GET", "/v1/me/balance", None).await?;
+                        json!({ "balance": b.get("available_chars").cloned().unwrap_or(Value::Null) })
+                    }
+                    "list_voices" | "search_voice_library" => {
+                        let mut q = format!("/v1/voices?provider=eleven&limit={}", a.get("page_size").and_then(Value::as_u64).unwrap_or(30).min(200));
+                        if !s("search").is_empty() { q += &format!("&q={}", enc(&s("search"))); }
+                        if !s("language").is_empty() { q += &format!("&language={}", enc(&s("language"))); }
+                        let v = self.sonic(key, "GET", &q, None).await?;
+                        let voices: Vec<Value> = v.get("items").and_then(Value::as_array).cloned().unwrap_or_default().into_iter().map(|x| json!({
+                            "id": x.get("id"), "name": x.get("name"), "language": x.get("language"), "gender": x.get("gender"),
+                            "models": ["eleven_v4", "eleven_v4_turbo", "eleven_v3", "eleven_multilingual_v2", "eleven_flash_v2_5", "eleven_turbo_v2_5"]
+                        })).collect();
+                        json!({ "voices": voices, "total": v.get("total").cloned().unwrap_or(json!(voices.len())), "has_more": false })
+                    }
+                    "add_library_voice" => json!({ "ok": true }),
+                    "estimate_tts" => json!({ "credits": s("text").chars().count() }),
+                    "cancel_job" => { let _ = self.sonic(key, "DELETE", &format!("/v1/tts/jobs/{}", enc(&s("job_id"))), None).await; json!({ "ok": true }) }
+                    "create_tts_job" => {
+                        let model = s("model").trim_start_matches("el_").trim_start_matches("dv_").trim_end_matches("_b").to_string();
+                        if model.starts_with("minimax_") { return Err("SonicVoice chỉ chạy model Eleven trong app này. Chọn model Eleven.".into()); }
+                        let vp = a.get("voice_params").cloned().unwrap_or(json!({}));
+                        let mut body = json!({ "kind": "single", "provider": "eleven", "text": s("text"), "voice_id": s("voice"),
+                            "model": if model.is_empty() { "eleven_v4".to_string() } else { model } });
+                        // Cả file một lần gọi: Sonic tự tách thành từng đoạn, mỗi đoạn một file (như nút "Tách văn bản" trên web).
+                        if let Some(t) = a.get("texts").filter(|t| t.is_array()) {
+                            body["kind"] = json!("batch");
+                            body["texts"] = t.clone();
+                            body.as_object_mut().unwrap().remove("text");
+                        }
+                        if let Some(l) = vp.get("language").and_then(Value::as_str).filter(|l| !l.is_empty()) { body["language"] = json!(l); }
+                        if let Some(sp) = vp.get("speed") { body["speed"] = sp.clone(); }
+                        let title = s("title");
+                        if !title.is_empty() { body["title"] = json!(title); }
+                        let r = self.sonic_create(key, body, &title).await?;
+                        json!({ "job_id": r.get("id").cloned().unwrap_or(Value::Null), "status": sonic_status(&r) })
+                    }
+                    "create_lines_job" => return Err("SonicVoice không có kiểu cả file trong 1 job. Chọn create_tts_job.".into()),
+                    "get_job" => {
+                        let mut r = self.sonic(key, "GET", &format!("/v1/tts/jobs/{}", enc(&s("job_id"))), None).await?;
+                        r["status"] = json!(sonic_status(&r));
+                        r
+                    }
+                    "list_jobs" => {
+                        let v = self.sonic(key, "GET", "/v1/tts/jobs?limit=100", None).await?;
+                        let jobs: Vec<Value> = v.get("items").and_then(Value::as_array).cloned().unwrap_or_default().into_iter().map(|mut j| { j["status"] = json!(sonic_status(&j)); j }).collect();
+                        json!({ "jobs": jobs })
+                    }
+                    "get_audio_link" => {
+                        let r = self.sonic(key, "GET", &format!("/v1/tts/jobs/{}", enc(&s("job_id"))), None).await?;
+                        if sonic_status(&r) != "completed" { return Err("Audio chưa sẵn sàng (not_ready).".into()); }
+                        let base = self.session.lock().unwrap().url.trim_end_matches('/').to_string();
+                        json!({ "url": format!("{base}/v1/tts/jobs/{}/audio", enc(&s("job_id"))) })
+                    }
+                    other => return Err(format!("Bản Sonic chưa hỗ trợ lệnh {other}.")),
+                };
+                Ok(json!({ "structuredContent": data }))
+            }
+        }
+    }
+
     async fn call_tool(&self, name: &str, args: Value) -> ApiResult {
         if name.starts_with("create_") {
             return self.create_with_rotation(name, args).await;
@@ -235,10 +389,20 @@ impl Backend {
 
     /// Chọn key còn lượt và giữ chỗ luôn (để nhiều job song song không cùng lấy lượt cuối).
     /// Hết lượt ở mọi key thì trả về số giây cần chờ.
+    fn is_sonic(&self) -> bool {
+        self.session.lock().unwrap().provider == "sonic"
+    }
+
+    /// Sonic: job thuộc về key tạo ra nó, nên chỉ dùng key đầu (hỏi trạng thái và tải audio cũng bằng key đó); không có hạn 60 job/giờ.
     fn reserve_key(&self) -> Result<String, u64> {
         let keys = self.session.lock().unwrap().keys.clone();
         let now = now_s();
         let mut q = self.quota.lock().unwrap();
+        if self.is_sonic() {
+            let key = keys.first().ok_or(60u64)?;
+            let until = q.blocked.get(&key_label(key)).copied().unwrap_or(0);
+            return if until > now { Err(until - now + 1) } else { Ok(key.clone()) };
+        }
         let mut wait = u64::MAX;
         for key in &keys {
             let label = key_label(key);
@@ -260,6 +424,9 @@ impl Backend {
     }
 
     fn release_key(&self, key: &str) {
+        if self.is_sonic() {
+            return;
+        }
         let mut q = self.quota.lock().unwrap();
         if let Some(v) = q.used.get_mut(&key_label(key)) {
             v.pop();
@@ -291,7 +458,7 @@ impl Backend {
                 Err(e) if is_rate_limit(&e) => {
                     // AIVIE đếm cả job tạo từ nơi khác bằng key này: khoá key theo thời gian họ báo, thử key kế tiếp.
                     self.release_key(&key);
-                    let secs = parse_retry_secs(&e).unwrap_or(3600);
+                    let secs = parse_retry_secs(&e).unwrap_or(if self.is_sonic() { 60 } else { 3600 });
                     self.block_key(&key, secs);
                     let _ = self.save_config();
                     self.log(format!("Key {} hết lượt (AIVIE báo chờ {secs} giây), chuyển key khác.", key_label(&key)));
@@ -316,7 +483,10 @@ impl Backend {
     }
 
     fn quota_json(&self) -> Value {
-        let keys = self.session.lock().unwrap().keys.clone();
+        let mut keys = self.session.lock().unwrap().keys.clone();
+        if self.is_sonic() {
+            keys.truncate(1);
+        }
         let now = now_s();
         let mut q = self.quota.lock().unwrap();
         let mut list = vec![];
@@ -407,6 +577,39 @@ impl Backend {
         }
     }
 
+    /// Job Sonic đã tách đoạn: tải từng đoạn về đúng file clip (theo thứ tự đoạn).
+    async fn download_job_clips(&self, job_id: &str, clips: &[PathBuf]) -> Result<(), String> {
+        let key = self.session.lock().unwrap().api_key.clone();
+        let base = self.session.lock().unwrap().url.trim_end_matches('/').to_string();
+        let job = self.sonic(&key, "GET", &format!("/v1/tts/jobs/{job_id}"), None).await?;
+        let mut items = job.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+        items.sort_by_key(|it| it.get("index").and_then(Value::as_u64).unwrap_or(u64::MAX));
+        if items.len() < clips.len() {
+            return Err(format!("not_ready: Sonic mới trả {}/{} đoạn.", items.len(), clips.len()));
+        }
+        let mut bytes_all = vec![];
+        for (i, path) in clips.iter().enumerate() {
+            let url = items[i].get("artifact_url").and_then(Value::as_str).ok_or("not_ready: đoạn chưa có file.")?;
+            let resp = self.client.get(format!("{base}{url}")).header("X-API-Key", &key).send().await.map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("Download đoạn {} HTTP {}", i + 1, resp.status().as_u16()));
+            }
+            let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+            if bytes.is_empty() {
+                return Err(format!("Đoạn {} tải về rỗng.", i + 1));
+            }
+            bytes_all.push((path.clone(), bytes));
+        }
+        // Tải đủ mới ghi: lỗi giữa chừng không để lại bộ clip nửa cũ nửa mới.
+        for (path, bytes) in bytes_all {
+            if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+            let tmp = path.with_extension("mp3.part");
+            std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+            std::fs::rename(&tmp, &path).map_err(|e| { let _ = std::fs::remove_file(&tmp); e.to_string() })?;
+        }
+        Ok(())
+    }
+
     async fn download_job_audio(&self, job_id: &str, full_path: &Path) -> Result<String, String> {
         let link = self.call_tool("get_audio_link", json!({ "job_id": job_id, "format": "mp3" })).await?;
         let data = content_json(&link);
@@ -415,7 +618,11 @@ impl Backend {
             .find_map(|k| data.get(*k).and_then(Value::as_str))
             .ok_or("AIVIE không trả download URL.")?
             .to_string();
-        let resp = self.client.get(&url).send().await.map_err(|e| e.to_string())?;
+        let mut dl = self.client.get(&url);
+        if self.session.lock().unwrap().provider == "sonic" {
+            dl = dl.header("X-API-Key", self.session.lock().unwrap().api_key.clone());
+        }
+        let resp = dl.send().await.map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
             return Err(format!("Download audio HTTP {}", resp.status().as_u16()));
         }
@@ -465,7 +672,7 @@ impl Backend {
         let model = obj.get("model").map(value_to_string).unwrap_or_default().to_lowercase();
         if let Some(vp) = obj.get_mut("voice_params").and_then(Value::as_object_mut) {
             let lang_auto = vp.get("language").and_then(Value::as_str) == Some("auto");
-            if model.contains("eleven") || lang_auto {
+            if (model.contains("eleven") && self.session.lock().unwrap().provider != "sonic") || lang_auto {
                 vp.remove("language");
             }
         }
@@ -477,13 +684,20 @@ impl Backend {
         let (args, full_path, filename) = self.prepare_tts(body).await?;
         // tool: create_tts_job (từng dòng) hoặc create_lines_job (cả file trong 1 job).
         let tool = body.get("tool").and_then(Value::as_str).filter(|t| *t == "create_lines_job").unwrap_or("create_tts_job");
+        let clips: Vec<PathBuf> = match body.get("clips").and_then(Value::as_array) {
+            Some(parts) => {
+                let dir = full_path.parent().map(Path::to_path_buf).unwrap_or_default();
+                parts.iter().map(|p| dir.join(format!("{}.mp3", safe_name(&value_to_string(p))))).collect()
+            }
+            None => vec![],
+        };
         let result = self.call_tool(tool, args).await?;
         let job_id = find_job_id(&result).ok_or("AIVIE không trả job_id.")?;
         {
             let mut jobs = self.render_jobs.lock().unwrap();
             // Render lại một clip: quên job cũ đã tải của clip đó, để tải bù không lấy nhầm bản cũ.
             jobs.retain(|_, j| !(j.downloaded && j.full_path == full_path));
-            jobs.insert(job_id.clone(), RenderJob { filename: filename.clone(), full_path, downloaded: false });
+            jobs.insert(job_id.clone(), RenderJob { filename: filename.clone(), full_path, downloaded: false, clips });
         }
         Ok(json!({ "jobId": job_id, "status": "queued", "filename": filename, "result": result }))
     }
@@ -517,12 +731,13 @@ impl Backend {
             if status == "completed" {
                 let local = {
                     let jobs = self.render_jobs.lock().unwrap();
-                    jobs.get(id).map(|j| (j.filename.clone(), j.full_path.clone(), j.downloaded))
+                    jobs.get(id).map(|j| (j.filename.clone(), j.full_path.clone(), j.downloaded, j.clips.clone()))
                 };
                 match local {
-                    Some((filename, full_path, downloaded)) => {
+                    Some((filename, full_path, downloaded, clips)) => {
                         if !downloaded {
-                            if let Err(e) = self.download_job_audio(id, &full_path).await {
+                            let got = if clips.is_empty() { self.download_job_audio(id, &full_path).await.map(|_| ()) } else { self.download_job_clips(id, &clips).await };
+                            if let Err(e) = got {
                                 // AIVIE báo completed nhưng audio chưa lên CDN: chờ tiếp ở lượt poll sau.
                                 if e.contains("chưa sẵn sàng") || e.contains("not_ready") || e.contains("HTTP 404") {
                                     out.insert(id.clone(), json!({ "status": "finalizing" }));
@@ -534,7 +749,7 @@ impl Backend {
                             self.mark_downloaded(id);
                         }
                         let duration = job.get("duration_seconds").cloned().unwrap_or(Value::Null);
-                        out.insert(id.clone(), json!({ "status": "completed", "duration": duration, "saved": { "filename": filename, "fullPath": full_path, "jobId": id } }));
+                        out.insert(id.clone(), json!({ "status": "completed", "duration": duration, "saved": { "filename": filename, "fullPath": full_path, "clips": clips, "jobId": id } }));
                     }
                     None => { out.insert(id.clone(), json!({ "status": "completed", "error": "Không tìm thấy local render job." })); }
                 }
@@ -773,7 +988,7 @@ impl Backend {
                 let quota = self.quota_json();
                 let s = self.session.lock().unwrap();
                 Ok(json!({
-                    "url": s.url, "connected": s.initialized, "tools": s.tools,
+                    "url": s.url, "provider": s.provider, "connected": s.initialized, "tools": s.tools,
                     "keyCount": s.keys.len(), "quota": quota,
                     "selectedTool": s.selected_tool, "hasSavedApiKey": !s.api_key.is_empty(),
                     "outputDir": self.output_dir, "dataDir": self.data_dir, "ffmpeg": self.ffmpeg
@@ -796,6 +1011,14 @@ impl Backend {
                 }
                 self.save_config()?;
                 Ok(json!({ "ok": true, "hasSavedApiKey": true, "keyCount": count }))
+            }
+            "/api/set-provider" => {
+                let want = s("provider").filter(|p| p == "aivie" || p == "sonic").ok_or("Nhà cung cấp không hợp lệ.")?;
+                {
+                    swap_provider(&mut self.session.lock().unwrap(), &want);
+                }
+                        self.save_config()?;
+                Ok(json!({ "ok": true, "provider": want }))
             }
             "/api/clear-key" => {
                 {
@@ -1110,6 +1333,30 @@ fn content_json(result: &Value) -> Value {
     result.clone()
 }
 
+/// Đổi nhà cung cấp: hoán đổi url/key đang dùng với bản cất; đổi sang chính nó thì giữ nguyên.
+fn swap_provider(s: &mut McpSession, want: &str) {
+    if s.provider == want {
+        return;
+    }
+    std::mem::swap(&mut s.url, &mut s.stash_url);
+    std::mem::swap(&mut s.keys, &mut s.stash_keys);
+    s.api_key = s.keys.first().cloned().unwrap_or_default();
+    s.provider = want.into();
+    s.initialized = false;
+    s.tools.clear();
+}
+
+fn sonic_status(j: &Value) -> &'static str {
+    match j.get("status").and_then(Value::as_str).unwrap_or("") {
+        "admitted" => "queued",
+        "running" => "rendering",
+        "succeeded" => "completed",
+        "failed" | "partial" => "failed",
+        "cancelled" => "cancelled",
+        _ => "queued",
+    }
+}
+
 fn job_status(data: &Value) -> String {
     data.get("status")
         .or(data.pointer("/job/status"))
@@ -1288,8 +1535,34 @@ mod tests {
     }
 
     #[test]
+    fn maps_sonic_job_status() {
+        let st = |s: &str| sonic_status(&json!({ "status": s }));
+        assert_eq!(
+            [st("admitted"), st("running"), st("succeeded"), st("failed"), st("partial"), st("cancelled")],
+            ["queued", "rendering", "completed", "failed", "failed", "cancelled"]
+        );
+    }
+
+    #[test]
+    fn switching_provider_swaps_keys_and_keeps_both() {
+        let mut s = McpSession {
+            provider: "aivie".into(), stash_url: "sonic-url".into(), stash_keys: vec!["wp_1".into()],
+            url: "aivie-url".into(), api_key: "aiv_1".into(), keys: vec!["aiv_1".into(), "aiv_2".into()],
+            protocol_version: String::new(), tools: vec![json!({})], selected_tool: String::new(), initialized: true,
+        };
+        swap_provider(&mut s, "sonic");
+        assert_eq!((s.provider.as_str(), s.url.as_str(), s.api_key.as_str()), ("sonic", "sonic-url", "wp_1"));
+        assert_eq!(s.stash_keys, vec!["aiv_1", "aiv_2"]);
+        assert!(!s.initialized && s.tools.is_empty());
+        swap_provider(&mut s, "sonic"); // đổi sang chính nó: không làm gì
+        assert_eq!(s.api_key, "wp_1");
+        swap_provider(&mut s, "aivie");
+        assert_eq!((s.url.as_str(), s.keys.len()), ("aivie-url", 2));
+    }
+
+    #[test]
     fn finds_the_finished_job_of_a_lost_clip() {
-        let job = |path: &str, downloaded| RenderJob { filename: String::new(), full_path: PathBuf::from(path), downloaded };
+        let job = |path: &str, downloaded| RenderJob { filename: String::new(), full_path: PathBuf::from(path), downloaded, clips: vec![] };
         let jobs = HashMap::from([("failed".to_string(), job("a/5.mp3", false)), ("done".to_string(), job("a/5.mp3", true))]);
         assert_eq!(downloaded_job(&jobs, Path::new("a/5.mp3")).as_deref(), Some("done"));
         assert_eq!(downloaded_job(&jobs, Path::new("a/6.mp3")), None);
