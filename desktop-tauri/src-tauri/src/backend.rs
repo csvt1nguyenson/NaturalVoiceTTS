@@ -268,7 +268,12 @@ impl Backend {
         let v: Value = serde_json::from_str(&text).unwrap_or(json!({ "raw": text.chars().take(600).collect::<String>() }));
         if !status.is_success() {
             let m = v.get("detail").or(v.get("error")).or(v.get("message")).map(value_to_string).unwrap_or_else(|| v.to_string());
-            return Err(format!("Sonic HTTP {}: {}", status.as_u16(), m));
+            let hint = match status.as_u16() {
+                402 => " (không đủ ký tự trong tài khoản SonicVoice)",
+                422 if m.contains("Không tìm thấy giọng") => " (voice này không có trong SonicVoice: bấm Tìm và chọn voice từ SonicVoice)",
+                _ => "",
+            };
+            return Err(format!("Sonic HTTP {}: {}{}", status.as_u16(), m, hint));
         }
         Ok(v)
     }
@@ -578,7 +583,8 @@ impl Backend {
     }
 
     /// Job Sonic đã tách đoạn: tải từng đoạn về đúng file clip (theo thứ tự đoạn).
-    async fn download_job_clips(&self, job_id: &str, clips: &[PathBuf]) -> Result<(), String> {
+    /// Trả về chỉ số các đoạn Sonic không tạo được (job partial); đoạn xong vẫn được ghi.
+    async fn download_job_clips(&self, job_id: &str, clips: &[PathBuf]) -> Result<Vec<usize>, String> {
         let key = self.session.lock().unwrap().api_key.clone();
         let base = self.session.lock().unwrap().url.trim_end_matches('/').to_string();
         let job = self.sonic(&key, "GET", &format!("/v1/tts/jobs/{job_id}"), None).await?;
@@ -587,8 +593,11 @@ impl Backend {
         if items.len() < clips.len() {
             return Err(format!("not_ready: Sonic mới trả {}/{} đoạn.", items.len(), clips.len()));
         }
+        let partial = job.get("status").and_then(Value::as_str) == Some("partial");
+        let mut failed = vec![];
         let mut bytes_all = vec![];
         for (i, path) in clips.iter().enumerate() {
+            if partial && items[i].get("status").and_then(Value::as_str) != Some("done") { failed.push(i); continue; }
             let url = items[i].get("artifact_url").and_then(Value::as_str).ok_or("not_ready: đoạn chưa có file.")?;
             let resp = self.client.get(format!("{base}{url}")).header("X-API-Key", &key).send().await.map_err(|e| e.to_string())?;
             if !resp.status().is_success() {
@@ -607,7 +616,7 @@ impl Backend {
             std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
             std::fs::rename(&tmp, &path).map_err(|e| { let _ = std::fs::remove_file(&tmp); e.to_string() })?;
         }
-        Ok(())
+        Ok(failed)
     }
 
     async fn download_job_audio(&self, job_id: &str, full_path: &Path) -> Result<String, String> {
@@ -735,9 +744,10 @@ impl Backend {
                 };
                 match local {
                     Some((filename, full_path, downloaded, clips)) => {
+                        let mut failed_idx: Vec<usize> = vec![];
                         if !downloaded {
-                            let got = if clips.is_empty() { self.download_job_audio(id, &full_path).await.map(|_| ()) } else { self.download_job_clips(id, &clips).await };
-                            if let Err(e) = got {
+                            let got = if clips.is_empty() { self.download_job_audio(id, &full_path).await.map(|_| vec![]) } else { self.download_job_clips(id, &clips).await };
+                            match got { Ok(f) => failed_idx = f, Err(e) => {
                                 // AIVIE báo completed nhưng audio chưa lên CDN: chờ tiếp ở lượt poll sau.
                                 if e.contains("chưa sẵn sàng") || e.contains("not_ready") || e.contains("HTTP 404") {
                                     out.insert(id.clone(), json!({ "status": "finalizing" }));
@@ -745,15 +755,15 @@ impl Backend {
                                     out.insert(id.clone(), json!({ "status": "completed", "error": e }));
                                 }
                                 continue;
-                            }
+                            } }
                             self.mark_downloaded(id);
                         }
                         let duration = job.get("duration_seconds").cloned().unwrap_or(Value::Null);
-                        out.insert(id.clone(), json!({ "status": "completed", "duration": duration, "saved": { "filename": filename, "fullPath": full_path, "clips": clips, "jobId": id } }));
+                        out.insert(id.clone(), json!({ "status": "completed", "duration": duration, "saved": { "filename": filename, "fullPath": full_path, "clips": clips, "failed": failed_idx, "jobId": id } }));
                     }
                     None => { out.insert(id.clone(), json!({ "status": "completed", "error": "Không tìm thấy local render job." })); }
                 }
-            } else if matches!(status.as_str(), "failed" | "cancelled" | "canceled") {
+            } else if matches!(status.as_str(), "failed" | "cancelled" | "canceled" | "interrupted") {
                 let err = job.get("error").or(job.get("message")).and_then(Value::as_str).map(String::from).unwrap_or_else(|| format!("AIVIE job {status}"));
                 out.insert(id.clone(), json!({ "status": status, "error": err }));
             } else {
@@ -1351,7 +1361,8 @@ fn sonic_status(j: &Value) -> &'static str {
         "admitted" => "queued",
         "running" => "rendering",
         "succeeded" => "completed",
-        "failed" | "partial" => "failed",
+        "partial" => "completed", // có đoạn xong, có đoạn lỗi: tải đoạn xong, đoạn lỗi báo riêng
+        "failed" => "failed",
         "cancelled" => "cancelled",
         _ => "queued",
     }
@@ -1539,7 +1550,7 @@ mod tests {
         let st = |s: &str| sonic_status(&json!({ "status": s }));
         assert_eq!(
             [st("admitted"), st("running"), st("succeeded"), st("failed"), st("partial"), st("cancelled")],
-            ["queued", "rendering", "completed", "failed", "failed", "cancelled"]
+            ["queued", "rendering", "completed", "failed", "completed", "cancelled"]
         );
     }
 

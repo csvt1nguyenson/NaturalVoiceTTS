@@ -262,9 +262,9 @@ async function applySelectedVoice() {
 function applyVoice(voice) {
   $("voiceName").value = voice.name || "";
   $("voiceId").value = voiceId(voice);
-  const models = voiceModels(voice);
-  // AIVIE: model đầu tiên trong danh sách là mặc định tương thích với voice.
-  if (models.length) {
+  const models = state.ui.provider === "sonic" ? voiceModels(voice).map((m) => m.replace(/_b$/, "")) : voiceModels(voice); // voice lưu từ AIVIE mang đuôi _b
+  // AIVIE: model đầu tiên trong danh sách là mặc định tương thích với voice. Sonic có danh sách model riêng.
+  if (models.length && state.ui.provider !== "sonic") {
     const current = $("model").value;
     let group = $("model").querySelector("#libraryModels");
     if (!group) {
@@ -587,7 +587,8 @@ function buildArgs(text) {
     const maxCredits = Number($("maxCredits")?.value || 0);
     if (maxCredits > 0) args.max_credits = Math.floor(maxCredits);
     if ($("useSettings").checked) {
-      args.voice_params = { speed: Number($("speed").value) };
+      // ElevenLabs nhận speed 0.8–1.2 (AIVIE từ chối ngoài khoảng, Sonic nhận 0.7–1.2); ô trống hoặc sai thì dùng 1.
+      args.voice_params = { speed: Math.min(1.2, Math.max(state.ui.provider === "sonic" ? 0.7 : 0.8, Number($("speed").value) || 1)) };
       // Chỉ gửi language trong voice_params cho model KHÔNG phải ElevenLabs
       const isElevenLabs = modelVal.includes("eleven");
       if ((!isElevenLabs || state.ui.provider === "sonic") && $("language").value && $("language").value !== "auto") {
@@ -893,7 +894,7 @@ async function pollActiveJobs() {
       if (!entry || !r) continue;
       if (r.status === "completed" && r.saved) { activeJobs.delete(id); entry.resolve(r); }
       else if (r.status === "completed" && r.error) { activeJobs.delete(id); entry.reject(Object.assign(new Error(r.error), { jobEnded: /Không tìm thấy local render job/.test(r.error) })); }
-      else if (r.status === "failed" || r.status === "cancelled" || r.status === "canceled") { activeJobs.delete(id); entry.reject(Object.assign(new Error(`AIVIE job ${r.status}${r.error ? `: ${r.error}` : ""}`), { jobEnded: true })); }
+      else if (r.status === "failed" || r.status === "cancelled" || r.status === "canceled" || r.status === "interrupted") { activeJobs.delete(id); entry.reject(Object.assign(new Error(`AIVIE job ${r.status}${r.error ? `: ${r.error}` : ""}`), { jobEnded: true })); }
       else if (r.status === "finalizing" && (entry.finalizing = (entry.finalizing || 0) + 1) > 9) {
         // AIVIE báo completed nhưng 90 giây vẫn không có audio: dừng hỏi để không tốn hạn mức API.
         activeJobs.delete(id);
@@ -1025,8 +1026,14 @@ async function renderFileSplit(items, label) {
     renderBatchFiles(); renderRows();
     const polled = await waitForPendingJob(head, jobId, { set status(v) { for (const item of chunk) item.status = v; } });
     const clips = polled.saved?.clips || [];
-    chunk.forEach((item, i) => { item.status = "Done"; item.output = `${item.part}.mp3`; item.fullPath = clips[i] || ""; });
+    const bad = new Set(polled.saved?.failed || []); // Sonic job partial: đoạn xong vẫn lưu, đoạn lỗi để chạy lại riêng
+    chunk.forEach((item, i) => {
+      if (bad.has(i)) { item.status = "Error"; item.error = "Sonic không tạo được đoạn này."; return; }
+      item.status = "Done"; item.output = `${item.part}.mp3`; item.fullPath = clips[i] || "";
+    });
   }
+  const lost = items.filter((i) => i.status === "Error").length;
+  if (lost) { log(`${label}: ${lost}/${items.length} đoạn Sonic không tạo được. Đoạn đã xong đã lưu, bấm "Chạy lại lỗi" để chạy riêng đoạn lỗi.`); renderBatchFiles(); renderRows(); return; }
   log(`${label}: Done, ${items.length} đoạn.`);
   renderBatchFiles(); renderRows();
   if (!$("autoSrt").checked) return;

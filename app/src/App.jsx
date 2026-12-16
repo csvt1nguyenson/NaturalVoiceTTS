@@ -10,7 +10,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { AlertDialog, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { actions, boot, desktop, getVersion, selectors, state, subscribe } from "./engine.js";
 import { bootUpdate } from "./update.js";
-import { LANGUAGES, MODELS } from "./options.js";
+import { LANGUAGES, MODELS, SONIC_MODELS } from "./options.js";
 
 const useStore = () => useSyncExternalStore(subscribe, getVersion);
 const TONE = { queued: "bg-muted text-muted-foreground", run: "bg-warn-soft text-warn", done: "bg-ok-soft text-ok", error: "bg-bad-soft text-bad" };
@@ -40,7 +40,6 @@ function Header() {
       <div className="flex items-baseline gap-3">
         <span className="text-[16px] font-bold">NaturalVoice</span>
         <span className="text-xs text-muted-foreground">{ui.appVersion}</span>
-        <span className="text-xs text-muted-foreground">Text &amp; subtitle sang giọng nói qua AIVIE hoặc SonicVoice</span>
       </div>
       <div className="flex items-center gap-4 text-sm text-muted-foreground">
         <span>Credit <strong className="text-foreground">{ui.credit}</strong></span>
@@ -98,7 +97,7 @@ const Sidebar = memo(function Sidebar() {
     <aside className="min-h-0 overflow-x-hidden overflow-y-auto border-r">
       <Fold id="key" title={<Text get={() => `Key ${state.ui.provider === "sonic" ? "SonicVoice" : "AIVIE"}`} />}>
         <Field label="Endpoint"><Input id="mcpUrl" defaultValue="https://app.aivie.pro/api/v1/mcp" /></Field>
-        <Field label="API key · mỗi dòng một key, tối đa 10"><Textarea id="apiKey" rows={3} spellCheck={false} className="resize-none font-mono text-xs" style={{ WebkitTextSecurity: "disc" }} placeholder={"aiv_… hoặc wp_…\n(mỗi dòng một key)"} /></Field>
+        <Field label="API key"><Textarea id="apiKey" rows={3} spellCheck={false} className="resize-none font-mono text-xs" style={{ WebkitTextSecurity: "disc" }} placeholder="aiv_… hoặc wp_…" /></Field>
         <div className="flex gap-1.5">
           <Btn variant="default" className="flex-1" onClick={actions.connect}>Kết nối</Btn>
           <Btn onClick={actions.saveKey}>Lưu key</Btn>
@@ -120,13 +119,12 @@ const Sidebar = memo(function Sidebar() {
         <div className="field"><label htmlFor="voiceName">Tên hoặc Voice ID</label>
           <div className="flex gap-1.5"><Input id="voiceName" placeholder="Tên voice hoặc Voice ID" /><Btn onClick={actions.searchVoice}>Tìm</Btn></div>
         </div>
-        <Field label="Voice ID đang dùng"><Input id="voiceId" className="font-mono text-xs" placeholder="Chọn từ kết quả tìm hoặc dán ID" /></Field>
-        <p className="text-xs text-muted-foreground"><Text get={() => state.ui.voiceMeta} /></p>
+        <Field label="Voice ID đang dùng"><Input id="voiceId" className="font-mono text-xs" placeholder="Voice ID" /></Field>
         <VoiceResults />
         <div className="flex gap-1.5"><Btn onClick={actions.addVoice}>+ Thêm vào Library</Btn><Btn onClick={actions.loadLibrary}>Library (Vip+)</Btn></div>
         <div className="grid grid-cols-2 gap-2">
-          <Field label="Model"><Select id="model" defaultValue="eleven_v4" onChange={actions.modelChanged}>
-            {MODELS.map(([group, list]) => <optgroup key={group} label={group}>{list.map(([v, name]) => <option key={v} value={v}>{name}</option>)}</optgroup>)}
+          <Field label="Model"><Select key={state.ui.provider} id="model" defaultValue="eleven_v4" onChange={actions.modelChanged}>
+            {(state.ui.provider === "sonic" ? SONIC_MODELS : MODELS).map(([group, list]) => <optgroup key={group} label={group}>{list.map(([v, name]) => <option key={v} value={v}>{name}</option>)}</optgroup>)}
           </Select></Field>
           <Field label="Ngôn ngữ"><Select id="language">{LANGUAGES.map(([v, name]) => <option key={v} value={v}>{name}</option>)}</Select></Field>
         </div>
@@ -161,7 +159,6 @@ const Sidebar = memo(function Sidebar() {
           <Field label="Ký tự tách"><Input id="splitChars" defaultValue=".,?!?。" /></Field>
           <Field label="Max credit"><Input id="maxCredits" type="number" min="1" placeholder="∞" /></Field>
         </div>
-        <p className="text-xs text-muted-foreground">AIVIE cho phép tối đa <strong><Text get={() => state.ui.concurrentLimit} /></strong> job cùng lúc. Clip vẫn lưu đúng thư mục và số thứ tự dù xong không theo thứ tự.</p>
       </Fold>
 
       {/* Tên trường gửi lên MCP: engine đọc, không hiện trên giao diện (như bản cũ). */}
@@ -225,7 +222,7 @@ function FileList() {
         <Btn size="xs" disabled={state.running || !state.batchFiles.length} onClick={actions.clearBatch}>Xoá danh sách</Btn>
       </div>
       <ul className="min-h-0 overflow-y-auto p-1.5">
-        {!state.batchFiles.length && <li className="p-2 text-sm text-muted-foreground">Chưa có file. Dán đường dẫn, chọn thư mục hoặc kéo thả file vào đây.</li>}
+        
         {state.batchFiles.map((file) => {
           const items = groups.get(file.source) || [];
           const done = items.filter(selectors.isDone).length;
@@ -264,7 +261,7 @@ const QueueRow = memo(function QueueRow({ part, text, title, status, error, path
 function QueueRows() {
   useStore();
   const items = selectors.visibleItems();
-  if (!items.length) return <Empty cols={4}>Chọn một file bên trái để xem từng dòng.</Empty>;
+  if (!items.length) return null;
   return items.map((item, i) => {
     const out = item.output || "";
     const path = item.fullPath || (!out || out.includes(":\\") || out.startsWith("\\\\") ? out : `${item.outputFolder}/${out}`);
@@ -375,15 +372,13 @@ function Dialogs() {
   useStore();
   const { modal, update, voiceToSave, confirm, providerPick } = state.ui;
   if (providerPick) return (
-    <Dialog title="Chọn nhà cung cấp giọng" desc="Mỗi nhà cung cấp có key và số dư riêng. Đổi lại bất cứ lúc nào bằng nút ở góc trên." onEscape={() => providerPick.choose(providerPick.current)} footer={null}>
+    <Dialog title="Chọn nhà cung cấp giọng" onEscape={() => providerPick.choose(providerPick.current)} footer={null}>
       <div className="grid grid-cols-2 gap-3">
-        {[["aivie", "AIVIE", "Từng dòng hoặc cả file", "60 job/giờ mỗi key, xoay nhiều key", "#3b82f6"], ["sonic", "SonicVoice", "Cả file 1 job", "Tự tách đoạn, tính theo ký tự", "#f59e0b"]].map(([id, name, line1, line2, color]) => (
+        {[["aivie", "AIVIE", "#3b82f6"], ["sonic", "SonicVoice", "#f59e0b"]].map(([id, name, color]) => (
           <button key={id} type="button" autoFocus={providerPick.current === id} onClick={() => providerPick.choose(id)}
             style={{ "--c": color, borderTopColor: color, boxShadow: providerPick.current === id ? `0 0 0 1px ${color}` : undefined }}
             className="flex flex-col items-start gap-1 rounded-lg border border-t-4 p-4 text-left outline-none transition-colors hover:bg-[color-mix(in_srgb,var(--c)_14%,transparent)] focus-visible:ring-2 focus-visible:ring-ring">
             <span className="flex w-full items-center justify-between text-base font-semibold"><span className="flex items-center gap-2"><span className="size-2.5 rounded-full" style={{ background: color }} />{name}</span>{providerPick.current === id && <Badge style={{ background: color, color: "#000" }}>Đang dùng</Badge>}</span>
-            <span className="text-sm">{line1}</span>
-            <span className="text-xs text-muted-foreground">{line2}</span>
           </button>
         ))}
       </div>
