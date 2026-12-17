@@ -224,6 +224,8 @@ async function validateVoiceModel() {
   if (!isAivieTtsTool()) return true;
   const id = $("voiceId").value.trim();
   if (!id) { log("Chưa chọn Voice ID."); return false; }
+  // Sonic: model chọn theo danh sách riêng, voice sai thì server trả 422 (đã có gợi ý). Không tra AIVIE Library.
+  if (state.ui.provider === "sonic") return true;
   const current = $("model").value;
   if (current.startsWith("el_") || current.startsWith("dv_")) return true;
   const voice = await resolveLibraryVoice({ id, name: $("voiceName").value.trim() });
@@ -392,10 +394,29 @@ function normalizeSourceItems(source) {
   }
 }
 
+// Sonic: tách câu ngay lúc nhập, mỗi câu một dòng một job (đọc cả đoạn dài hay bị lỗi đuôi).
+// Không cắt giữa "！？", trước と/っ sau ngoặc đóng (「…。」と), sau viết tắt kiểu U.S. hay khi câu sau mở đầu bằng chữ thường.
+// shortcut: viết tắt dài kiểu "Prof. García" vẫn bị tách; thêm danh sách viết tắt nếu gặp.
+function sonicSentences(text) {
+  const parts = String(text || "").trim().split(/(?<=[。！？])(?![。！？」』）])|(?<=[。！？][」』）])(?![とっ」』）])|(?<=[.!?…]["'»”)]?)\s+/).map((p) => p.trim()).filter(Boolean);
+  const out = [];
+  for (const part of parts) {
+    const prev = out[out.length - 1];
+    if (prev !== undefined && (part.length < 8 || prev.length < 8 || /(?<!\p{L})(\p{Lu})\1?\.$/u.test(prev) || /^\p{Ll}/u.test(part))) {
+      out[out.length - 1] = prev + (/[。！？」』）]$/.test(prev) ? "" : " ") + part;
+    } else out.push(part);
+  }
+  return out;
+}
+
+// Đường nhập cả thư mục: AIVIE giữ nguyên dòng, Sonic tách câu.
+const splitForProvider = (lines) => (state.ui.provider === "sonic" ? lines.flatMap(sonicSentences) : lines);
+
 // Tách một dòng thành nhiều câu theo "Ký tự tách" (chỉ khi bật Tự tách câu file lẻ).
 function splitText(text) {
   const line = String(text || "").trim();
   if (!line) return [];
+  if (state.ui.provider === "sonic") return sonicSentences(line);
   if (!$("autoSplit")?.checked) return [line];
   const chars = ($("splitChars")?.value || ".?!").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   if (!chars) return [line];
@@ -506,7 +527,7 @@ async function addBatchFolder(files) {
   const isDiskPath = /^[a-zA-Z]:[\\/]|^\\\\/.test(basePath);
   for (const file of txtFiles) {
     const text = await file.text();
-    const chunks = parseTxtByLine(text);
+    const chunks = splitForProvider(parseTxtByLine(text));
     const relative = file.webkitRelativePath || file.name;
     if (alreadyLoaded(relative, file.name)) continue;
     const stem = fileStem(file.name);
@@ -530,7 +551,7 @@ async function addBatchFolder(files) {
 
 function addBatchTextFile(file) {
   if (alreadyLoaded(file.fullPath || file.relativePath || file.name, file.name)) return;
-  const chunks = parseTxtByLine(file.text);
+  const chunks = splitForProvider(parseTxtByLine(file.text));
   // Tạo folder con mang tên file ngay tại nơi có file txt
   const stem = fileStem(file.name);
   const folder = file.dirPath ? `${file.dirPath}\\${stem}` : `batch/${fileStem(file.relativePath || file.name)}`;
@@ -721,6 +742,7 @@ function askAcceptV2(message) {
   });
   return v2Prompt;
 }
+const jobVendor = () => (state.ui.provider === "sonic" ? "Sonic" : "AIVIE");
 // Gọi /api/start-render. Idempotency key lưu ở holder[keyName]; khi có accept_v2 dùng key riêng vì nội dung gửi đã khác.
 // V4 bảo trì: thử v3 (vẫn đọc audio tag) trước khi hỏi v2. Nhớ kết quả tới khi đóng app.
 let v3Works = null;
@@ -768,7 +790,7 @@ async function startRender(body, holder, keyName) {
 async function startOrResume(holder, request, keyName, prepare) {
   const signature = JSON.stringify(request);
   if (holder.pendingJob?.signature === signature) {
-    log(`Hỏi lại AIVIE job ${holder.pendingJob.jobId}, không tạo job mới.`);
+    log(`Hỏi lại ${jobVendor()} job ${holder.pendingJob.jobId}, không tạo job mới.`);
     return holder.pendingJob.jobId;
   }
   holder.pendingJob = null;
@@ -812,8 +834,8 @@ async function callTool(item, index) {
       clipNumber: item.part || index + 1
     }, "idempotencyKey", estimateFirst);
     item.jobId = jobId;
-    item.status = "Waiting AIVIE";
-    log(`AIVIE job ${jobId}: queued`);
+    item.status = `Waiting ${jobVendor()}`;
+    log(`${jobVendor()} job ${jobId}: queued`);
     renderBatchFiles();
     renderRows();
     // Chờ poller dùng chung báo kết quả (một request cho mọi job, tiết kiệm hạn mức API).
@@ -894,7 +916,7 @@ async function pollActiveJobs() {
       if (!entry || !r) continue;
       if (r.status === "completed" && r.saved) { activeJobs.delete(id); entry.resolve(r); }
       else if (r.status === "completed" && r.error) { activeJobs.delete(id); entry.reject(Object.assign(new Error(r.error), { jobEnded: /Không tìm thấy local render job/.test(r.error) })); }
-      else if (r.status === "failed" || r.status === "cancelled" || r.status === "canceled" || r.status === "interrupted") { activeJobs.delete(id); entry.reject(Object.assign(new Error(`AIVIE job ${r.status}${r.error ? `: ${r.error}` : ""}`), { jobEnded: true })); }
+      else if (r.status === "failed" || r.status === "cancelled" || r.status === "canceled" || r.status === "interrupted") { activeJobs.delete(id); entry.reject(Object.assign(new Error(`${jobVendor()} job ${r.status}${r.error ? `: ${r.error}` : ""}`), { jobEnded: true })); }
       else if (r.status === "finalizing" && (entry.finalizing = (entry.finalizing || 0) + 1) > 9) {
         // AIVIE báo completed nhưng 90 giây vẫn không có audio: dừng hỏi để không tốn hạn mức API.
         activeJobs.delete(id);
@@ -904,10 +926,12 @@ async function pollActiveJobs() {
         entry.item.status = r.status === "rendering" ? "Rendering" : `${state.ui.provider === "sonic" ? "Sonic" : "AIVIE"} ${r.status}`;
         // Kẹt hàng chờ: huỷ trên AIVIE để trả chỗ, rồi tạo lại (bằng model mới nếu vừa đổi vì bảo trì).
         const stuck = isStuckJob(r.status, jobModels.get(id), Date.now());
-        if (stuck || Date.now() - entry.since > 15 * 60 * 1000) {
+        // Sonic xếp hàng lâu (có khi hơn 15 phút): huỷ sớm thì mất chỗ trong hàng và phải tạo lại, nên chờ tới 2 giờ.
+        const limitMin = state.ui.provider === "sonic" ? 120 : 15;
+        if (stuck || Date.now() - entry.since > limitMin * 60 * 1000) {
           activeJobs.delete(id); jobModels.delete(id);
           callMcpTool("cancel_job", { job_id: id }).catch(() => {});
-          entry.reject(Object.assign(new Error(stuck ? `AIVIE job ${id} tạo bằng model đang bảo trì, kẹt hàng chờ: đã huỷ, tạo lại.` : `AIVIE job ${id} chờ quá 15 phút: đã huỷ.`), { jobEnded: true, stale: true, requeue: stuck }));
+          entry.reject(Object.assign(new Error(stuck ? `AIVIE job ${id} tạo bằng model đang bảo trì, kẹt hàng chờ: đã huỷ, tạo lại.` : `${state.ui.provider === "sonic" ? "Sonic" : "AIVIE"} job ${id} chờ quá ${limitMin} phút: đã huỷ.`), { jobEnded: true, stale: true, requeue: stuck }));
         }
       }
     }
@@ -948,7 +972,6 @@ function usingLinesTool() { return $("toolSelect")?.value === "create_lines_job"
 function isAivieTtsTool() { return ["create_tts_job", "create_lines_job"].includes($("toolSelect")?.value); }
 // create_lines_job luôn chạy theo kiểu "cả file trong 1 job"; create_tts_job theo ô Cách render.
 function renderMode() {
-  if (state.ui.provider === "sonic") return "file"; // Sonic: gửi cả file, server tự tách đoạn
   if (usingLinesTool()) return "file";
   return $("renderMode")?.value === "line" ? "line" : "file";
 }
@@ -996,59 +1019,14 @@ function parentFolderOf(outputFolder) {
   return idx > 0 ? f.slice(0, idx) : "";
 }
 
-// SonicVoice: cả file trong 1 request, server tách từng đoạn thành 1 file; app lưu đoạn N thành N.mp3 rồi ghép như chế độ từng dòng.
-// Sonic nhận tối đa 200 đoạn và 300.000 ký tự mỗi job: file dài thì chia thành nhiều job, chạy lần lượt.
-const SONIC_MAX_ITEMS = 200, SONIC_MAX_CHARS = 250000;
-function sonicChunks(items) {
-  const out = []; let cur = [], chars = 0;
-  for (const item of items) {
-    const n = String(item.text || "").length;
-    if (cur.length && (cur.length >= SONIC_MAX_ITEMS || chars + n > SONIC_MAX_CHARS)) { out.push(cur); cur = []; chars = 0; }
-    cur.push(item); chars += n;
-  }
-  if (cur.length) out.push(cur);
-  return out;
-}
-async function renderFileSplit(items, label) {
-  const first = items[0];
-  const base = fileStem(first.fileName || first.source || "output");
-  const chunks = sonicChunks(items);
-  for (const [n, chunk] of chunks.entries()) {
-    const head = chunk[0];
-    const args = { ...buildArgs(""), title: base.slice(0, 120) };
-    delete args.text; args.texts = chunk.map((i) => String(i.text).trim());
-    for (const item of chunk) item.status = "Creating job";
-    renderBatchFiles(); renderRows();
-    const request = { tool: "create_tts_job", args, outputFolder: head.outputFolder || "single-import", clipNumber: `${base}_split${n}`, fileBaseName: base, clips: chunk.map((i) => i.part) };
-    const jobId = await startOrResume(head, request, "fileJobKey", null);
-    log(`Sonic job ${jobId}: ${label}${chunks.length > 1 ? ` phần ${n + 1}/${chunks.length}` : ""} (${chunk.length} đoạn), queued`);
-    for (const item of chunk) { item.status = "Waiting Sonic"; item.jobId = jobId; }
-    renderBatchFiles(); renderRows();
-    const polled = await waitForPendingJob(head, jobId, { set status(v) { for (const item of chunk) item.status = v; } });
-    const clips = polled.saved?.clips || [];
-    const bad = new Set(polled.saved?.failed || []); // Sonic job partial: đoạn xong vẫn lưu, đoạn lỗi để chạy lại riêng
-    chunk.forEach((item, i) => {
-      if (bad.has(i)) { item.status = "Error"; item.error = "Sonic không tạo được đoạn này."; return; }
-      item.status = "Done"; item.output = `${item.part}.mp3`; item.fullPath = clips[i] || "";
-    });
-  }
-  const lost = items.filter((i) => i.status === "Error").length;
-  if (lost) { log(`${label}: ${lost}/${items.length} đoạn Sonic không tạo được. Đoạn đã xong đã lưu, bấm "Chạy lại lỗi" để chạy riêng đoạn lỗi.`); renderBatchFiles(); renderRows(); return; }
-  log(`${label}: Done, ${items.length} đoạn.`);
-  renderBatchFiles(); renderRows();
-  if (!$("autoSrt").checked) return;
-  const all = state.items.filter((i) => i.source === first.source);
-  if (all.every(isDone)) await joinItems(all, true);
-}
-
 // Render toàn bộ dòng của một file bằng MỘT create_tts_job (AIVIE nhận tới 100.000 ký tự).
 // Kết quả: <tên file>_full.mp3 ở thư mục cha + .srt căn theo thời lượng thật.
 async function renderWholeFile(items, label) {
-  if (state.ui.provider === "sonic") return renderFileSplit(items, label);
   const first = items[0];
   const base = fileStem(first.fileName || first.source || "output");
   const fullText = items.map((i) => String(i.text || "").trim()).filter(Boolean).join("\n\n");
-  if (fullText.length > 100000) throw new Error(`File quá dài (${fullText.length} ký tự, tối đa 100.000). Dùng chế độ Từng dòng.`);
+  const maxChars = state.ui.provider === "sonic" ? 80000 : 100000;
+  if (fullText.length > maxChars) throw new Error(`File quá dài (${fullText.length} ký tự, tối đa ${maxChars}). Dùng chế độ Từng dòng.`);
   const useLines = usingLinesTool();
   const args = { ...buildArgs(fullText), title: base.slice(0, 120) };
   if (useLines) { delete args.text; args.lines = buildTimedLines(items); }
@@ -1578,8 +1556,6 @@ async function applyProvider(data, want) {
   }
   state.ui.provider = data.provider || "aivie";
   if ($("mcpUrl")) $("mcpUrl").value = data.url || "";
-  const rm = $("renderMode");
-  if (rm) { if (state.ui.provider === "sonic") rm.value = "file"; rm.disabled = state.ui.provider === "sonic"; rm.title = rm.disabled ? "SonicVoice luôn gửi cả file 1 job" : ""; }
   if (state.ui.provider === "aivie") syncToolMode(false);
   log(`Nhà cung cấp: ${PROVIDER_NAME[state.ui.provider]}.`);
   return data;
@@ -1603,6 +1579,8 @@ async function switchProvider() {
   if (want === state.ui.provider) return;
   let data = await (await apiFetch("/api/status")).json();
   data = await applyProvider(data, want);
+  // Sonic tách câu lúc nạp file, AIVIE thì không: danh sách cũ không dùng lại được.
+  if (state.items.length) { actions.clearBatch(); log("Đã xoá danh sách vì đổi nhà cung cấp. Quét lại thư mục."); }
   await startProvider(data);
 }
 

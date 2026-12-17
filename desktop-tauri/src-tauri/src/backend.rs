@@ -35,8 +35,6 @@ struct RenderJob {
     full_path: PathBuf,
     /// Đã tải audio của job này chưa. Không dựa vào file có sẵn: render lại phải thay file cũ.
     downloaded: bool,
-    /// Job SonicVoice tách sẵn nhiều đoạn: file đích của từng đoạn, theo thứ tự.
-    clips: Vec<PathBuf>,
 }
 
 /// Lượt tạo job đã dùng của từng key (theo đuôi key), tính trong 1 giờ trượt.
@@ -284,12 +282,13 @@ impl Backend {
         let ids = |v: &Value| -> Vec<String> {
             v.get("items").and_then(Value::as_array).into_iter().flatten().filter_map(|j| j.get("id").and_then(Value::as_str).map(String::from)).collect()
         };
-        let before = if title.is_empty() { vec![] } else { ids(&self.sonic(key, "GET", "/v1/tts/jobs?limit=20", None).await.unwrap_or(json!({}))) };
+        // Chỉ nhận lại job khi biết chắc những job nào đã có từ trước, không thì có thể lấy nhầm audio lần chạy cũ.
+        let before = if title.is_empty() { None } else { self.sonic(key, "GET", "/v1/tts/jobs?limit=20", None).await.ok().map(|v| ids(&v)) };
         let mut last = String::new();
         for attempt in 0..4u64 {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_secs(3 * attempt)).await;
-                if !title.is_empty() {
+                if let Some(before) = &before {
                     if let Ok(v) = self.sonic(key, "GET", "/v1/tts/jobs?limit=20", None).await {
                         let found = v.get("items").and_then(Value::as_array).into_iter().flatten()
                             .find(|j| j.get("title").and_then(Value::as_str) == Some(title) && j.get("id").and_then(Value::as_str).map(|i| !before.iter().any(|b| b == i)).unwrap_or(false));
@@ -346,12 +345,6 @@ impl Backend {
                         let vp = a.get("voice_params").cloned().unwrap_or(json!({}));
                         let mut body = json!({ "kind": "single", "provider": "eleven", "text": s("text"), "voice_id": s("voice"),
                             "model": if model.is_empty() { "eleven_v4".to_string() } else { model } });
-                        // Cả file một lần gọi: Sonic tự tách thành từng đoạn, mỗi đoạn một file (như nút "Tách văn bản" trên web).
-                        if let Some(t) = a.get("texts").filter(|t| t.is_array()) {
-                            body["kind"] = json!("batch");
-                            body["texts"] = t.clone();
-                            body.as_object_mut().unwrap().remove("text");
-                        }
                         if let Some(l) = vp.get("language").and_then(Value::as_str).filter(|l| !l.is_empty()) { body["language"] = json!(l); }
                         if let Some(sp) = vp.get("speed") { body["speed"] = sp.clone(); }
                         let title = s("title");
@@ -582,43 +575,6 @@ impl Backend {
         }
     }
 
-    /// Job Sonic đã tách đoạn: tải từng đoạn về đúng file clip (theo thứ tự đoạn).
-    /// Trả về chỉ số các đoạn Sonic không tạo được (job partial); đoạn xong vẫn được ghi.
-    async fn download_job_clips(&self, job_id: &str, clips: &[PathBuf]) -> Result<Vec<usize>, String> {
-        let key = self.session.lock().unwrap().api_key.clone();
-        let base = self.session.lock().unwrap().url.trim_end_matches('/').to_string();
-        let job = self.sonic(&key, "GET", &format!("/v1/tts/jobs/{job_id}"), None).await?;
-        let mut items = job.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
-        items.sort_by_key(|it| it.get("index").and_then(Value::as_u64).unwrap_or(u64::MAX));
-        if items.len() < clips.len() {
-            return Err(format!("not_ready: Sonic mới trả {}/{} đoạn.", items.len(), clips.len()));
-        }
-        let partial = job.get("status").and_then(Value::as_str) == Some("partial");
-        let mut failed = vec![];
-        let mut bytes_all = vec![];
-        for (i, path) in clips.iter().enumerate() {
-            if partial && items[i].get("status").and_then(Value::as_str) != Some("done") { failed.push(i); continue; }
-            let url = items[i].get("artifact_url").and_then(Value::as_str).ok_or("not_ready: đoạn chưa có file.")?;
-            let resp = self.client.get(format!("{base}{url}")).header("X-API-Key", &key).send().await.map_err(|e| e.to_string())?;
-            if !resp.status().is_success() {
-                return Err(format!("Download đoạn {} HTTP {}", i + 1, resp.status().as_u16()));
-            }
-            let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-            if bytes.is_empty() {
-                return Err(format!("Đoạn {} tải về rỗng.", i + 1));
-            }
-            bytes_all.push((path.clone(), bytes));
-        }
-        // Tải đủ mới ghi: lỗi giữa chừng không để lại bộ clip nửa cũ nửa mới.
-        for (path, bytes) in bytes_all {
-            if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
-            let tmp = path.with_extension("mp3.part");
-            std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-            std::fs::rename(&tmp, &path).map_err(|e| { let _ = std::fs::remove_file(&tmp); e.to_string() })?;
-        }
-        Ok(failed)
-    }
-
     async fn download_job_audio(&self, job_id: &str, full_path: &Path) -> Result<String, String> {
         let link = self.call_tool("get_audio_link", json!({ "job_id": job_id, "format": "mp3" })).await?;
         let data = content_json(&link);
@@ -649,6 +605,7 @@ impl Backend {
             let _ = std::fs::remove_file(&tmp);
             return Err(e.to_string());
         }
+        if self.is_sonic() { self.trim_and_log(full_path); }
         Ok(url)
     }
 
@@ -693,20 +650,13 @@ impl Backend {
         let (args, full_path, filename) = self.prepare_tts(body).await?;
         // tool: create_tts_job (từng dòng) hoặc create_lines_job (cả file trong 1 job).
         let tool = body.get("tool").and_then(Value::as_str).filter(|t| *t == "create_lines_job").unwrap_or("create_tts_job");
-        let clips: Vec<PathBuf> = match body.get("clips").and_then(Value::as_array) {
-            Some(parts) => {
-                let dir = full_path.parent().map(Path::to_path_buf).unwrap_or_default();
-                parts.iter().map(|p| dir.join(format!("{}.mp3", safe_name(&value_to_string(p))))).collect()
-            }
-            None => vec![],
-        };
         let result = self.call_tool(tool, args).await?;
         let job_id = find_job_id(&result).ok_or("AIVIE không trả job_id.")?;
         {
             let mut jobs = self.render_jobs.lock().unwrap();
             // Render lại một clip: quên job cũ đã tải của clip đó, để tải bù không lấy nhầm bản cũ.
             jobs.retain(|_, j| !(j.downloaded && j.full_path == full_path));
-            jobs.insert(job_id.clone(), RenderJob { filename: filename.clone(), full_path, downloaded: false, clips });
+            jobs.insert(job_id.clone(), RenderJob { filename: filename.clone(), full_path, downloaded: false });
         }
         Ok(json!({ "jobId": job_id, "status": "queued", "filename": filename, "result": result }))
     }
@@ -740,14 +690,12 @@ impl Backend {
             if status == "completed" {
                 let local = {
                     let jobs = self.render_jobs.lock().unwrap();
-                    jobs.get(id).map(|j| (j.filename.clone(), j.full_path.clone(), j.downloaded, j.clips.clone()))
+                    jobs.get(id).map(|j| (j.filename.clone(), j.full_path.clone(), j.downloaded))
                 };
                 match local {
-                    Some((filename, full_path, downloaded, clips)) => {
-                        let mut failed_idx: Vec<usize> = vec![];
+                    Some((filename, full_path, downloaded)) => {
                         if !downloaded {
-                            let got = if clips.is_empty() { self.download_job_audio(id, &full_path).await.map(|_| vec![]) } else { self.download_job_clips(id, &clips).await };
-                            match got { Ok(f) => failed_idx = f, Err(e) => {
+                            if let Err(e) = self.download_job_audio(id, &full_path).await {
                                 // AIVIE báo completed nhưng audio chưa lên CDN: chờ tiếp ở lượt poll sau.
                                 if e.contains("chưa sẵn sàng") || e.contains("not_ready") || e.contains("HTTP 404") {
                                     out.insert(id.clone(), json!({ "status": "finalizing" }));
@@ -755,11 +703,11 @@ impl Backend {
                                     out.insert(id.clone(), json!({ "status": "completed", "error": e }));
                                 }
                                 continue;
-                            } }
+                            }
                             self.mark_downloaded(id);
                         }
                         let duration = job.get("duration_seconds").cloned().unwrap_or(Value::Null);
-                        out.insert(id.clone(), json!({ "status": "completed", "duration": duration, "saved": { "filename": filename, "fullPath": full_path, "clips": clips, "failed": failed_idx, "jobId": id } }));
+                        out.insert(id.clone(), json!({ "status": "completed", "duration": duration, "saved": { "filename": filename, "fullPath": full_path, "jobId": id } }));
                     }
                     None => { out.insert(id.clone(), json!({ "status": "completed", "error": "Không tìm thấy local render job." })); }
                 }
@@ -900,6 +848,13 @@ impl Backend {
             "joinedMp3Path": joined,
             "warning": warning
         }))
+    }
+
+    fn trim_and_log(&self, file: &Path) {
+        if let Some(end) = trim_tail_blip(&self.ffmpeg, file) {
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            self.log(format!("Cắt mẩu tiếng thừa ở đuôi {name}, giữ tới giây {end:.2}."));
+        }
     }
 
     fn probe_duration(&self, file: &Path) -> Option<f64> {
@@ -1361,11 +1316,33 @@ fn sonic_status(j: &Value) -> &'static str {
         "admitted" => "queued",
         "running" => "rendering",
         "succeeded" => "completed",
-        "partial" => "completed", // có đoạn xong, có đoạn lỗi: tải đoạn xong, đoạn lỗi báo riêng
+        "partial" => "failed",
         "failed" => "failed",
         "cancelled" => "cancelled",
         _ => "queued",
     }
+}
+
+// Cắt mẩu thừa Sonic chèn ở đuôi, trả về giây đã cắt. Cắt không được thì giữ nguyên clip.
+fn trim_tail_blip(ffmpeg: &Path, file: &Path) -> Option<f64> {
+    let out = run_hidden(ffmpeg).args(["-v", "error", "-i"]).arg(file).args(["-ac", "1", "-ar", "44100", "-f", "s16le", "-"]).output().ok()?;
+    let pcm: Vec<i16> = out.stdout.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+    let end = tail_cut(&pcm, 44100)?;
+    let tmp = file.with_extension("trim.mp3");
+    let ok = run_hidden(ffmpeg).args(["-y", "-v", "error", "-i"]).arg(file).args(["-t", &format!("{end:.3}"), "-c", "copy"]).arg(&tmp)
+        .output().map(|o| o.status.success()).unwrap_or(false);
+    if !ok || std::fs::rename(&tmp, file).is_err() { let _ = std::fs::remove_file(&tmp); return None; }
+    Some(end)
+}
+
+// Đuôi lỗi của Sonic: đọc xong, lặng hơn 0,7 giây, rồi một mẩu âm dưới 0,5 giây.
+// Trả về giây cần cắt (sau tiếng nói cuối 0,3 giây).
+fn tail_cut(pcm: &[i16], rate: usize) -> Option<f64> {
+    let loud: Vec<usize> = pcm.iter().enumerate().filter(|(_, v)| v.unsigned_abs() > 327).map(|(i, _)| i).collect();
+    let last = *loud.last()?;
+    let cut = loud.windows(2).rposition(|w| w[1] - w[0] > rate * 7 / 10)?;
+    if last - loud[cut + 1] >= rate / 2 { return None; }
+    Some((loud[cut] + rate * 3 / 10) as f64 / rate as f64)
 }
 
 fn job_status(data: &Value) -> String {
@@ -1546,11 +1523,36 @@ mod tests {
     }
 
     #[test]
+    fn cuts_only_a_short_blip_after_a_long_pause() {
+        let (r, tone) = (1000, |ms: usize| vec![5000i16; ms]);
+        let quiet = |ms: usize| vec![0i16; ms];
+        let clip = |pause, tail| [tone(2000), quiet(pause), tone(tail), quiet(200)].concat();
+        assert_eq!(tail_cut(&clip(1200, 200), r), Some(2.299));
+        assert_eq!(tail_cut(&clip(400, 200), r), None); // ngắt nghỉ thường
+        assert_eq!(tail_cut(&clip(1200, 900), r), None); // cả một câu
+        assert_eq!(tail_cut(&quiet(500), r), None);
+    }
+
+    #[test]
+    fn trims_the_blip_from_a_real_mp3() {
+        let dir = std::env::temp_dir().join(format!("nv-trim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("1.mp3");
+        // 2 giây tiếng, lặng 1,2 giây, mẩu 0,2 giây, lặng 0,2 giây.
+        let made = run_hidden("ffmpeg").args(["-y", "-v", "error", "-f", "lavfi", "-i", "aevalsrc=0.5*sin(2*PI*440*t)*(lt(t\\,2)+between(t\\,3.2\\,3.4)):d=3.6"]).arg(&file).status().unwrap();
+        assert!(made.success());
+        let end = trim_tail_blip(Path::new("ffmpeg"), &file).expect("phải cắt");
+        assert!((end - 2.3).abs() < 0.1, "{end}");
+        assert_eq!(trim_tail_blip(Path::new("ffmpeg"), &file), None); // cắt rồi thì thôi
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn maps_sonic_job_status() {
         let st = |s: &str| sonic_status(&json!({ "status": s }));
         assert_eq!(
             [st("admitted"), st("running"), st("succeeded"), st("failed"), st("partial"), st("cancelled")],
-            ["queued", "rendering", "completed", "failed", "completed", "cancelled"]
+            ["queued", "rendering", "completed", "failed", "failed", "cancelled"]
         );
     }
 
@@ -1573,7 +1575,7 @@ mod tests {
 
     #[test]
     fn finds_the_finished_job_of_a_lost_clip() {
-        let job = |path: &str, downloaded| RenderJob { filename: String::new(), full_path: PathBuf::from(path), downloaded, clips: vec![] };
+        let job = |path: &str, downloaded| RenderJob { filename: String::new(), full_path: PathBuf::from(path), downloaded };
         let jobs = HashMap::from([("failed".to_string(), job("a/5.mp3", false)), ("done".to_string(), job("a/5.mp3", true))]);
         assert_eq!(downloaded_job(&jobs, Path::new("a/5.mp3")).as_deref(), Some("done"));
         assert_eq!(downloaded_job(&jobs, Path::new("a/6.mp3")), None);

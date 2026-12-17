@@ -74,7 +74,7 @@ test("retryLater skips tools without idempotency and pointless errors", () => {
 
 test("a created job is resumed, not resubmitted, unless it ended or the request changed", async () => {
   let creates = 0, fail;
-  const c = load(["async function startOrResume(", "async function waitForPendingJob("], {
+  const c = load(["async function startOrResume(", "async function waitForPendingJob("], { jobVendor: () => "AIVIE",
     startRender: async (req) => { req.args.idempotency_key = "k"; creates += 1; return { jobId: `j${creates}` }; },
     waitForJobResult: async () => { if (fail) throw fail; return { saved: {} }; }
   });
@@ -174,7 +174,7 @@ test("engine import exposes a quiet store without browser globals", () => {
 test("loading the same file twice never duplicates lines", () => {
   const state = { items: [], batchFiles: [], activeSource: "" };
   const c = load(["function alreadyLoaded(", "function registerBatchFile(", "function addBatchTextFile(", "function addSingleEntries("], {
-    state, fileStem: (n) => n.replace(/\.[^.]+$/, ""), parseTxtByLine: (t) => t.split("\n"), splitText: (t) => [t]
+    state, fileStem: (n) => n.replace(/\.[^.]+$/, ""), parseTxtByLine: (t) => t.split("\n"), splitText: (t) => [t], splitForProvider: (l) => l
   });
   const file = { name: "a.txt", fullPath: "D:/x/a.txt", dirPath: "D:/x", text: "1\n2" };
   c.addBatchTextFile(file); c.addBatchTextFile(file);
@@ -226,4 +226,14 @@ test("an old stopped run ending late does not stop the new run", () => {
   assert.equal(ctx.state.running, true);
   ctx.endRun(fresh);
   assert.equal(ctx.state.running, false);
+});
+
+test("sonic splits sentences without breaking decimals", () => {
+  const { sonicSentences } = load(["function sonicSentences("], {});
+  assert.deepEqual([...sonicSentences("人口の42.7%が住んでいます。その答えは三つの力でした。")], ["人口の42.7%が住んでいます。", "その答えは三つの力でした。"]);
+  assert.deepEqual([...sonicSentences("It rose 3.5 metres. Nobody expected that.")], ["It rose 3.5 metres.", "Nobody expected that."]);
+  assert.deepEqual([...sonicSentences("The U.S. Navy arrived at 5 p.m. and nobody noticed it.")], ["The U.S. Navy arrived at 5 p.m. and nobody noticed it."]);
+  assert.deepEqual([...sonicSentences("彼は「もう二度とここには戻らない。」と静かに言いました。")], ["彼は「もう二度とここには戻らない。」と静かに言いました。"]);
+  assert.deepEqual([...sonicSentences("それは本当なのでしょうか！？答えは次の章でお話しします。")], ["それは本当なのでしょうか！？", "答えは次の章でお話しします。"]);
+  assert.deepEqual([...sonicSentences("はい。そうです。これが三つ目の理由になります。")], ["はい。そうです。", "これが三つ目の理由になります。"]);
 });
