@@ -394,29 +394,10 @@ function normalizeSourceItems(source) {
   }
 }
 
-// Sonic: tách câu ngay lúc nhập, mỗi câu một dòng một job (đọc cả đoạn dài hay bị lỗi đuôi).
-// Không cắt giữa "！？", trước と/っ sau ngoặc đóng (「…。」と), sau viết tắt kiểu U.S. hay khi câu sau mở đầu bằng chữ thường.
-// shortcut: viết tắt dài kiểu "Prof. García" vẫn bị tách; thêm danh sách viết tắt nếu gặp.
-function sonicSentences(text) {
-  const parts = String(text || "").trim().split(/(?<=[。！？])(?![。！？」』）])|(?<=[。！？][」』）])(?![とっ」』）])|(?<=[.!?…]["'»”)]?)\s+/).map((p) => p.trim()).filter(Boolean);
-  const out = [];
-  for (const part of parts) {
-    const prev = out[out.length - 1];
-    if (prev !== undefined && (part.length < 8 || prev.length < 8 || /(?<!\p{L})(\p{Lu})\1?\.$/u.test(prev) || /^\p{Ll}/u.test(part))) {
-      out[out.length - 1] = prev + (/[。！？」』）]$/.test(prev) ? "" : " ") + part;
-    } else out.push(part);
-  }
-  return out;
-}
-
-// Đường nhập cả thư mục: AIVIE giữ nguyên dòng, Sonic tách câu.
-const splitForProvider = (lines) => (state.ui.provider === "sonic" ? lines.flatMap(sonicSentences) : lines);
-
-// Tách một dòng thành nhiều câu theo "Ký tự tách" (chỉ khi bật Tự tách câu file lẻ).
+// Tách một dòng thành nhiều câu theo "Ký tự tách" (chỉ khi bật Tự tách câu file lẻ), giống nhau cho AIVIE và Sonic.
 function splitText(text) {
   const line = String(text || "").trim();
   if (!line) return [];
-  if (state.ui.provider === "sonic") return sonicSentences(line);
   if (!$("autoSplit")?.checked) return [line];
   const chars = ($("splitChars")?.value || ".?!").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   if (!chars) return [line];
@@ -527,7 +508,7 @@ async function addBatchFolder(files) {
   const isDiskPath = /^[a-zA-Z]:[\\/]|^\\\\/.test(basePath);
   for (const file of txtFiles) {
     const text = await file.text();
-    const chunks = splitForProvider(parseTxtByLine(text));
+    const chunks = parseTxtByLine(text);
     const relative = file.webkitRelativePath || file.name;
     if (alreadyLoaded(relative, file.name)) continue;
     const stem = fileStem(file.name);
@@ -551,7 +532,7 @@ async function addBatchFolder(files) {
 
 function addBatchTextFile(file) {
   if (alreadyLoaded(file.fullPath || file.relativePath || file.name, file.name)) return;
-  const chunks = splitForProvider(parseTxtByLine(file.text));
+  const chunks = parseTxtByLine(file.text);
   // Tạo folder con mang tên file ngay tại nơi có file txt
   const stem = fileStem(file.name);
   const folder = file.dirPath ? `${file.dirPath}\\${stem}` : `batch/${fileStem(file.relativePath || file.name)}`;
@@ -1579,8 +1560,6 @@ async function switchProvider() {
   if (want === state.ui.provider) return;
   let data = await (await apiFetch("/api/status")).json();
   data = await applyProvider(data, want);
-  // Sonic tách câu lúc nạp file, AIVIE thì không: danh sách cũ không dùng lại được.
-  if (state.items.length) { actions.clearBatch(); log("Đã xoá danh sách vì đổi nhà cung cấp. Quét lại thư mục."); }
   await startProvider(data);
 }
 
